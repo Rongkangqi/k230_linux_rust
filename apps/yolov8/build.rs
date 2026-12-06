@@ -2,7 +2,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=native/k230.cc");
-    for var in ["K230_CXX", "K230_STAGING"] {
+    for var in ["K230_CXX", "K230_STAGING", "K230_MMZ_ARCHIVE"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     if env::var_os("CARGO_FEATURE_BOARD").is_none() {
@@ -45,7 +45,13 @@ fn main() {
         "libdrm.so",
         "libmmz.a",
     ] {
-        let source = sdk_libs.join(filename);
+        let source = if filename == "libmmz.a" {
+            env::var_os("K230_MMZ_ARCHIVE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| sdk_libs.join(filename))
+        } else {
+            sdk_libs.join(filename)
+        };
         println!("cargo:rerun-if-changed={}", source.display());
         fs::copy(&source, libs.join(filename))
             .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
