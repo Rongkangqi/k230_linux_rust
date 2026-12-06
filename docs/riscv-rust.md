@@ -54,7 +54,7 @@ cargo check --locked --offline --target riscv64gc-unknown-linux-gnu \
   --manifest-path labs/dw-i2c/Cargo.toml
 ```
 
-测试覆盖正常读、NACK 对应的 abort 路径、接收超时、关闭未确认、无效地址和控制器忙。寄存器实现只在主机模型验证。AIMaix 生产镜像由 Linux DesignWare 驱动管理同一个 I²C0，应用从 `/dev/i2c-0` 使用它。
+这份最小练习覆盖正常读、NACK 对应的 abort 路径、接收超时、关闭未确认、无效地址和控制器忙。后续的 [真正 I²C0 内核传输实现](rust-i2c0.md) 将扩展后的 Rust 状态机接入 Linux DesignWare 平台层，并已在 AIMaix 上验证。应用继续从 `/dev/i2c-0` 使用它。
 
 ## 4. 怎样继续把控制器写成 Rust
 

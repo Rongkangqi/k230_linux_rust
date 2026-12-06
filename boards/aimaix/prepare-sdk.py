@@ -73,6 +73,7 @@ dts = f"""// SPDX-License-Identifier: GPL-2.0 OR MIT
 # The module supplies its own 24 MHz clock.
 dts += """
 &i2c0 {
+	compatible = "canaan,k230-i2c-rust", "snps,designware-i2c";
 	status = "okay";
 	clock-frequency = <100000>;
 	pinctrl-names = "default";
@@ -124,12 +125,33 @@ dts += """
 """
 
 path = "arch/riscv/boot/dts/canaan/k230-canmv-dongshanpi-lpddr4.dts"
-patch = f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
-patch += "".join(difflib.unified_diff([], dts.splitlines(keepends=True),
-                                      "/dev/null", f"b/{path}"))
-(overlay / "linux/0060-dongshanpi-lpddr4-gc2093-aml020t.patch").write_text(patch)
+
+def new_kernel_file(path, contents):
+    header = f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+    return header + "".join(difflib.unified_diff(
+        [], contents.splitlines(keepends=True), "/dev/null", f"b/{path}"
+    ))
+
+
+kernel_patches = overlay / "linux"
+(kernel_patches / "0060-dongshanpi-lpddr4-gc2093-aml020t.patch").write_text(
+    new_kernel_file(path, dts)
+)
 shutil.copyfile(Path(__file__).with_name("0061-canaan-dsi-panel-clock.patch"),
-                overlay / "linux/0061-canaan-dsi-panel-clock.patch")
+                kernel_patches / "0061-canaan-dsi-panel-clock.patch")
+shutil.copyfile(Path(__file__).with_name("0063-k230-rust-i2c0.patch"),
+                kernel_patches / "0063-k230-rust-i2c0.patch")
+
+driver = Path(__file__).resolve().parents[2] / "drivers/k230-i2c0"
+rust_sources = (
+    ("k230-i2c-engine.rs", driver / "engine.rs"),
+    ("k230-i2c-rust.rs", driver / "kernel.rs"),
+    ("k230-i2c-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0064-k230-rust-i2c0-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/i2c/busses/{name}", source.read_text(encoding="utf-8"))
+    for name, source in rust_sources
+))
 
 sensor_patch = Path(__file__).with_name("0062-vvcam-gc2093-aimaix.patch").resolve()
 if subprocess.run(["git", "apply", "--reverse", "--check", str(sensor_patch)],

@@ -27,7 +27,7 @@ status 缺省按 okay 显示。probe 结果和连线情况需在设备上检查�
 | `/soc/sdhci1@91581000` | `canaan,k230-dw-mshc` | `0x91581000 + 0x1000` | okay |
 | `/soc/gpio@9140b000` | `canaan,k230-apb-gpio` | `0x9140b000 + 0x1000` | okay |
 | `/soc/gpio@9140c000` | `canaan,k230-apb-gpio` | `0x9140c000 + 0x1000` | okay |
-| `/soc/i2c@91405000` | `snps,designware-i2c` | `0x91405000 + 0x1000` | okay |
+| `/soc/i2c@91405000` | `canaan,k230-i2c-rust snps,designware-i2c` | `0x91405000 + 0x1000` | okay |
 | `/soc/i2c@91406000` | `snps,designware-i2c` | `0x91406000 + 0x1000` | disabled |
 | `/soc/i2c@91407000` | `snps,designware-i2c` | `0x91407000 + 0x1000` | disabled |
 | `/soc/i2c@91408000` | `snps,designware-i2c` | `0x91408000 + 0x1000` | okay |

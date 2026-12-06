@@ -61,7 +61,7 @@ git -C "$SDK" remote add origin https://github.com/kendryte/k230_linux_sdk.git
 git -C "$SDK" fetch --depth=1 origin 7db6f7aa91dc922550f43fc3063317b25f10714e
 git -C "$SDK" switch --detach FETCH_HEAD
 sudo make -C "$SDK" toolchain_and_depend
-rustup target add riscv64gc-unknown-linux-gnu
+rustup target add riscv64gc-unknown-linux-gnu riscv64imac-unknown-none-elf
 bash "$REPO/scripts/build-image.sh" "$SDK" 12
 ```
 
@@ -89,7 +89,7 @@ output/k230_canmv_dongshanpi_lpddr4_defconfig/images/sysimage-sdcard.img.gz
 
 文件名沿用 SDK 的 `sdcard` 命名，嘉楠将其用于 SD/eMMC。烧录前对 Windows 侧的实际输入文件计算 SHA-256。 [官方构建目录与镜像说明](https://www.kendryte.com/k230_linux/en/main/app_develop_guide/other/sdk_description.html)
 
-发布前在已有的固定版本 WSL SDK 中用 `build-image.sh` 重建，核对了两种镜像文件的 SHA-256 和 rootfs 中的 `/usr/bin/k230-yolov8`。上面的真机记录来自此前烧录验证的构建。
+上面的真机记录来自此前烧录验证的构建。当前镜像的 Rust I²C0、GC2093 和 YOLOv8 新一轮真机结果见 [I²C0 构建及验证](rust-i2c0.md)。
 
 ## 4. 用 LYNX MCP 写入并验证
 

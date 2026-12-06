@@ -22,6 +22,11 @@ else
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 command -v cargo >/dev/null
+target_libdir="$(rustc --target riscv64imac-unknown-none-elf --print target-libdir)"
+compgen -G "$target_libdir/libcore-*.rlib" >/dev/null || {
+    echo "Install the kernel Rust target: rustup target add riscv64imac-unknown-none-elf" >&2
+    exit 2
+}
 export BR2_PRIMARY_SITE="${BR2_PRIMARY_SITE:-https://download.kendryte.com/k230/downloads/dl}"
 
 if [[ ! -e "$sdk" ]]; then
@@ -49,6 +54,11 @@ make -j"$jobs"
 bash "$repo/scripts/build-app.sh" "$sdk"
 make -j"$jobs"
 images="$sdk/output/$conf/images"
+if ! grep -aFq 'canaan,k230-i2c-rust' "$images/k230-canmv-dongshanpi-lpddr4.dtb" ||
+   ! grep -Eq '[[:space:]]k230_i2c_rust_xfer$' "$sdk/output/$conf/build"/linux-*/System.map; then
+    echo "The built kernel or DTB lacks Rust I2C0. Use a fresh SDK build or rebuild its kernel from the prepared patches." >&2
+    exit 2
+fi
 cd "$images"
 sha256sum sysimage-sdcard.img sysimage-sdcard.img.gz > SHA256SUMS
 printf 'Images: %s\n' "$images"

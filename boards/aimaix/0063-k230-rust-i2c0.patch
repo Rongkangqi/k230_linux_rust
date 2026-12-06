@@ -1,0 +1,172 @@
+--- a/drivers/i2c/busses/i2c-designware-master.c
++++ b/drivers/i2c/busses/i2c-designware-master.c
+@@ -16,7 +16,10 @@
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+@@ -742,6 +745,82 @@
+ 	.functionality = i2c_dw_func,
+ };
+ 
++/*
++ * K230 I2C0 uses the same platform, regmap and timing setup. The Rust object
++ * implements the master transaction and owns the controller for this call.
++ */
++extern int k230_i2c_rust_xfer(struct dw_i2c_dev *dev, const struct i2c_msg *msgs,
++			     int num, u32 rx_depth, u64 timeout_ns);
++
++int k230_i2c_reg_read(struct dw_i2c_dev *dev, u32 reg, u32 *value);
++int k230_i2c_reg_write(struct dw_i2c_dev *dev, u32 reg, u32 value);
++u64 k230_i2c_time_ns(void);
++void k230_i2c_pause(void);
++
++int k230_i2c_reg_read(struct dw_i2c_dev *dev, u32 reg, u32 *value)
++{
++	return regmap_read(dev->map, reg, value);
++}
++
++int k230_i2c_reg_write(struct dw_i2c_dev *dev, u32 reg, u32 value)
++{
++	return regmap_write(dev->map, reg, value);
++}
++
++u64 k230_i2c_time_ns(void)
++{
++	return ktime_get_ns();
++}
++
++void k230_i2c_pause(void)
++{
++	usleep_range(10, 30);
++}
++
++static int k230_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
++{
++	struct dw_i2c_dev *dev = i2c_get_adapdata(adap);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev->dev);
++	if (ret < 0)
++		return ret;
++
++	ret = i2c_dw_acquire_lock(dev);
++	if (ret)
++		goto put_pm;
++
++	ret = i2c_dw_wait_bus_not_busy(dev);
++	if (ret) {
++		i2c_dw_release_lock(dev);
++		goto put_pm;
++	}
++
++	ret = k230_i2c_rust_xfer(dev, msgs, num, dev->rx_fifo_depth,
++				jiffies_to_nsecs(adap->timeout));
++	i2c_dw_release_lock(dev);
++	if (ret == -ETIMEDOUT) {
++		dev_warn_ratelimited(dev->dev, "Rust I2C transfer timed out\n");
++		i2c_recover_bus(adap);
++		i2c_dw_init_master(dev);
++	}
++
++put_pm:
++	pm_runtime_mark_last_busy(dev->dev);
++	pm_runtime_put_autosuspend(dev->dev);
++	return ret;
++}
++
++static u32 k230_i2c_functionality(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C;
++}
++
++static const struct i2c_algorithm k230_i2c_rust_algo = {
++	.master_xfer = k230_i2c_master_xfer,
++	.functionality = k230_i2c_functionality,
++};
++
+ static const struct i2c_adapter_quirks i2c_dw_quirks = {
+ 	.flags = I2C_AQ_NO_ZERO_LEN,
+ };
+@@ -983,6 +1062,7 @@
+ 	struct i2c_adapter *adap = &dev->adapter;
+ 	unsigned long irq_flags;
+ 	unsigned int ic_con;
++	bool rust_master;
+ 	int ret;
+ 
+ 	init_completion(&dev->cmd_complete);
+@@ -1025,10 +1105,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	snprintf(adap->name, sizeof(adap->name),
+-		 "Synopsys DesignWare I2C adapter");
++	rust_master = of_device_is_compatible(dev->dev->of_node, "canaan,k230-i2c-rust");
++	strscpy(adap->name, rust_master ? "K230 Rust DesignWare I2C" :
++		"Synopsys DesignWare I2C adapter", sizeof(adap->name));
+ 	adap->retries = 3;
+-	adap->algo = &i2c_dw_algo;
++	adap->algo = rust_master ? &k230_i2c_rust_algo : &i2c_dw_algo;
+ 	adap->quirks = &i2c_dw_quirks;
+ 	adap->dev.parent = dev->dev;
+ 	i2c_set_adapdata(adap, dev);
+@@ -1049,12 +1130,13 @@
+ 	regmap_write(dev->map, DW_IC_INTR_MASK, 0);
+ 	i2c_dw_release_lock(dev);
+ 
+-	ret = devm_request_irq(dev->dev, dev->irq, i2c_dw_isr, irq_flags,
+-			       dev_name(dev->dev), dev);
+-	if (ret) {
+-		dev_err(dev->dev, "failure requesting irq %i: %d\n",
+-			dev->irq, ret);
+-		return ret;
++	if (!rust_master) {
++		ret = devm_request_irq(dev->dev, dev->irq, i2c_dw_isr, irq_flags,
++				       dev_name(dev->dev), dev);
++		if (ret) {
++			dev_err(dev->dev, "failure requesting irq %i: %d\n", dev->irq, ret);
++			return ret;
++		}
+ 	}
+ 
+ 	ret = i2c_dw_init_recovery_info(dev);
+@@ -1071,6 +1153,8 @@
+ 	ret = i2c_add_numbered_adapter(adap);
+ 	if (ret)
+ 		dev_err(dev->dev, "failure adding adapter: %d\n", ret);
++	else if (rust_master)
++		dev_info(dev->dev, "Rust polling master registered as i2c-%d\n", adap->nr);
+ 	pm_runtime_put_noidle(dev->dev);
+ 
+ 	return ret;
+--- a/drivers/i2c/busses/Makefile
++++ b/drivers/i2c/busses/Makefile
+@@ -54,6 +54,21 @@
+ obj-$(CONFIG_I2C_DESIGNWARE_CORE)			+= i2c-designware-core.o
+ i2c-designware-core-y					:= i2c-designware-common.o
+ i2c-designware-core-y					+= i2c-designware-master.o
++
++# Freestanding LP64 Rust object for the K230 vendor kernel.
++i2c-designware-core-y += k230-i2c-rust.o
++targets += k230-i2c-rust.o
++
++quiet_cmd_k230_i2c_rust = RUSTC   $@
++      cmd_k230_i2c_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_i2c0 --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-i2c-rust.lds -o $@ $@.raw && \
++	rm -f $@.raw
++
++$(obj)/k230-i2c-rust.o: $(src)/k230-i2c-rust.rs $(src)/k230-i2c-engine.rs $(src)/k230-i2c-rust.lds FORCE
++	$(call if_changed,k230_i2c_rust)
+ i2c-designware-core-$(CONFIG_I2C_DESIGNWARE_SLAVE) 	+= i2c-designware-slave.o
+ obj-$(CONFIG_I2C_DESIGNWARE_PLATFORM)			+= i2c-designware-platform.o
+ i2c-designware-platform-y 				:= i2c-designware-platdrv.o
