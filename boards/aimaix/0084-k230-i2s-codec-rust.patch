@@ -1,0 +1,1156 @@
+--- a/sound/soc/dwc_canaan/canaan-dwc-i2s.c
++++ b/sound/soc/dwc_canaan/canaan-dwc-i2s.c
+@@ -39,66 +39,32 @@
+ 	return readl(io_base + reg);
+ }
+ 
+-static inline void i2s_disable_channels(struct dw_i2s_dev *dev, u32 stream)
+-{
+-	u32 i = 0;
+-
+-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		for (i = 0; i < 4; i++)
+-			i2s_write_reg(dev->i2s_base, TER(i), 0);
+-	} else {
+-		for (i = 0; i < 4; i++)
+-			i2s_write_reg(dev->i2s_base, RER(i), 0);
+-	}
+-}
+-
+-static inline void i2s_clear_irqs(struct dw_i2s_dev *dev, u32 stream)
+-{
+-	u32 i = 0;
+-
+-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		for (i = 0; i < 4; i++)
+-			i2s_read_reg(dev->i2s_base, TOR(i));
+-	} else {
+-		for (i = 0; i < 4; i++)
+-			i2s_read_reg(dev->i2s_base, ROR(i));
+-	}
+-}
+-
+-static inline void i2s_disable_irqs(struct dw_i2s_dev *dev, u32 stream,
+-				    int chan_nr)
+-{
+-	u32 i, irq;
+-
+-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		for (i = 0; i < (chan_nr / 2); i++) {
+-			irq = i2s_read_reg(dev->i2s_base, IMR(i));
+-			i2s_write_reg(dev->i2s_base, IMR(i), irq | 0x30);
+-		}
+-	} else {
+-		for (i = 0; i < (chan_nr / 2); i++) {
+-			irq = i2s_read_reg(dev->i2s_base, IMR(i));
+-			i2s_write_reg(dev->i2s_base, IMR(i), irq | 0x03);
+-		}
+-	}
+-}
+-
+-static inline void i2s_enable_irqs(struct dw_i2s_dev *dev, u32 stream,
+-				   int chan_nr)
+-{
+-	u32 i, irq;
+-
+-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		for (i = 0; i < (chan_nr / 2); i++) {
+-			irq = i2s_read_reg(dev->i2s_base, IMR(i));
+-			i2s_write_reg(dev->i2s_base, IMR(i), irq & ~0x30);
+-		}
+-	} else {
+-		for (i = 0; i < (chan_nr / 2); i++) {
+-			irq = i2s_read_reg(dev->i2s_base, IMR(i));
+-			i2s_write_reg(dev->i2s_base, IMR(i), irq & ~0x03);
+-		}
+-	}
++struct k230_i2s_format {
++	u32 slot_bits;
++	u32 resolution;
++	u32 dma_bytes;
++	u32 clock_control;
++};
++
++extern int k230_i2s_rust_format(u32 bits, struct k230_i2s_format *format);
++extern void k230_i2s_rust_configure(void __iomem *base, bool capture, u32 channels,
++				    u32 resolution, u32 fifo, u32 mask);
++extern void k230_i2s_rust_clear_overruns(void __iomem *base, bool capture);
++extern void k230_i2s_rust_trigger(void __iomem *base, bool capture, bool enable,
++				  bool last, bool irq_mode, u32 channels,
++				  u32 slots, u32 offset);
++
++u32 k230_i2s_read32(void __iomem *base, u32 offset);
++void k230_i2s_write32(void __iomem *base, u32 offset, u32 value);
++
++u32 k230_i2s_read32(void __iomem *base, u32 offset)
++{
++	return i2s_read_reg(base, offset);
++}
++
++void k230_i2s_write32(void __iomem *base, u32 offset, u32 value)
++{
++	i2s_write_reg(base, offset, value);
+ }
+ 
+ static irqreturn_t i2s_irq_handler(int irq, void *dev_id)
+@@ -111,8 +77,8 @@
+ 	for (i = 0; i < 4; i++)
+ 		isr[i] = i2s_read_reg(dev->i2s_base, ISR(i));
+ 
+-	i2s_clear_irqs(dev, SNDRV_PCM_STREAM_PLAYBACK);
+-	i2s_clear_irqs(dev, SNDRV_PCM_STREAM_CAPTURE);
++	k230_i2s_rust_clear_overruns(dev->i2s_base, false);
++	k230_i2s_rust_clear_overruns(dev->i2s_base, true);
+ 
+ 	for (i = 0; i < 4; i++) {
+ 		/*
+@@ -152,84 +118,6 @@
+ 		return IRQ_NONE;
+ }
+ 
+-static void i2s_enable_dma(struct dw_i2s_dev *dev, u32 stream)
+-{
+-	u32 dma_reg = i2s_read_reg(dev->i2s_base, I2S_DMACR);
+-
+-	/* Enable DMA handshake for stream */
+-	if (stream == SNDRV_PCM_STREAM_PLAYBACK)
+-		dma_reg |= I2S_DMAEN_TXBLOCK;
+-	else
+-		dma_reg |= I2S_DMAEN_RXBLOCK;
+-
+-	i2s_write_reg(dev->i2s_base, I2S_DMACR, dma_reg);
+-}
+-
+-static void i2s_disable_dma(struct dw_i2s_dev *dev, u32 stream)
+-{
+-	u32 dma_reg = i2s_read_reg(dev->i2s_base, I2S_DMACR);
+-
+-	/* Disable DMA handshake for stream */
+-	if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-		dma_reg &= ~I2S_DMAEN_TXBLOCK;
+-		i2s_write_reg(dev->i2s_base, I2S_RTXDMA, 1);
+-	} else {
+-		dma_reg &= ~I2S_DMAEN_RXBLOCK;
+-		i2s_write_reg(dev->i2s_base, I2S_RRXDMA, 1);
+-	}
+-	i2s_write_reg(dev->i2s_base, I2S_DMACR, dma_reg);
+-}
+-
+-static void i2s_start(struct dw_i2s_dev *dev,
+-		      struct snd_pcm_substream *substream)
+-{
+-	struct i2s_clk_config_data *config = &dev->config;
+-
+-	u32 reg = IER_IEN;
+-
+-	if (dev->tdm_slots) {
+-		reg |= (dev->tdm_slots - 1) << IER_TDM_SLOTS_SHIFT;
+-		reg |= IER_INTF_TYPE;
+-		reg |= dev->frame_offset << IER_FRAME_OFF_SHIFT;
+-	}
+-
+-	i2s_write_reg(dev->i2s_base, IER, reg);
+-
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-		i2s_write_reg(dev->i2s_base, ITER, 1);
+-	else
+-		i2s_write_reg(dev->i2s_base, IRER, 1);
+-
+-	/* I2S needs to enable IRQ to make a handshake with DMAC on the JH7110 SoC */
+-	if (dev->use_pio || dev->is_jh7110)
+-		i2s_enable_irqs(dev, substream->stream, config->chan_nr);
+-	else
+-		i2s_enable_dma(dev, substream->stream);
+-
+-	i2s_write_reg(dev->i2s_base, CER, 1);
+-}
+-
+-static void i2s_stop(struct dw_i2s_dev *dev,
+-		struct snd_pcm_substream *substream)
+-{
+-
+-	i2s_clear_irqs(dev, substream->stream);
+-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+-		i2s_write_reg(dev->i2s_base, ITER, 0);
+-	else
+-		i2s_write_reg(dev->i2s_base, IRER, 0);
+-
+-	if (dev->use_pio || dev->is_jh7110)
+-		i2s_disable_irqs(dev, substream->stream, 8);
+-	else
+-		i2s_disable_dma(dev, substream->stream);
+-
+-	if (!dev->active) {
+-		i2s_write_reg(dev->i2s_base, CER, 0);
+-		i2s_write_reg(dev->i2s_base, IER, 0);
+-	}
+-}
+-
+ static int dw_i2s_startup(struct snd_pcm_substream *substream,
+ 			  struct snd_soc_dai *cpu_dai)
+ {
+@@ -247,30 +135,9 @@
+ 
+ static void dw_i2s_config(struct dw_i2s_dev *dev, int stream)
+ {
+-	u32 ch_reg;
+-	struct i2s_clk_config_data *config = &dev->config;
+-
+-
+-	i2s_disable_channels(dev, stream);
+-
+-	for (ch_reg = 0; ch_reg < (config->chan_nr / 2); ch_reg++) {
+-		if (stream == SNDRV_PCM_STREAM_PLAYBACK) {
+-			i2s_write_reg(dev->i2s_base, TCR(ch_reg),
+-				      dev->xfer_resolution);
+-			i2s_write_reg(dev->i2s_base, TFCR(ch_reg),
+-				      dev->fifo_th - 1);
+-			i2s_write_reg(dev->i2s_base, TER(ch_reg), TER_TXCHEN |
+-				      dev->tdm_mask << TER_TXSLOT_SHIFT);
+-		} else {
+-			i2s_write_reg(dev->i2s_base, RCR(ch_reg),
+-				      dev->xfer_resolution);
+-			i2s_write_reg(dev->i2s_base, RFCR(ch_reg),
+-				      dev->fifo_th - 1);
+-			i2s_write_reg(dev->i2s_base, RER(ch_reg), RER_RXCHEN |
+-				      dev->tdm_mask << RER_RXSLOT_SHIFT);
+-		}
+-
+-	}
++	k230_i2s_rust_configure(dev->i2s_base, stream == SNDRV_PCM_STREAM_CAPTURE,
++			       dev->config.chan_nr, dev->xfer_resolution,
++			       dev->fifo_th, dev->tdm_mask);
+ }
+ 
+ static int dw_i2s_hw_params(struct snd_pcm_substream *substream,
+@@ -278,46 +145,25 @@
+ {
+ 	struct dw_i2s_dev *dev = snd_soc_dai_get_drvdata(dai);
+ 	struct i2s_clk_config_data *config = &dev->config;
++	struct k230_i2s_format format;
+ 	int ret;
+ 
+ 	switch (params_format(params)) {
+ 	case SNDRV_PCM_FORMAT_S16_LE:
+-		// config->data_width = 16;
+-		// dev->ccr = 0x00;
+-		config->data_width = 32;
+-		dev->xfer_resolution = 0x02;
+-		dev->ccr = 0x10;
+-		dev->capture_dma_data.dt.addr_width = DMA_SLAVE_BUSWIDTH_2_BYTES;
+-		dev->play_dma_data.dt.addr_width = DMA_SLAVE_BUSWIDTH_2_BYTES;
+-		break;
+-
+ 	case SNDRV_PCM_FORMAT_S24_LE:
+-		// config->data_width = 24;
+-		// dev->ccr = 0x08;
+-		config->data_width = 32;
+-		dev->ccr = 0x10;
+-		dev->xfer_resolution = 0x04;
+-		dev->capture_dma_data.dt.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+-		dev->play_dma_data.dt.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+-		break;
+-
+ 	case SNDRV_PCM_FORMAT_S32_LE:
+-		config->data_width = 32;
+-		dev->ccr = 0x10;
+-		dev->xfer_resolution = 0x05;
+-		dev->capture_dma_data.dt.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+-		dev->play_dma_data.dt.addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+-		break;
+-
++		break;
+ 	default:
+-		dev_err(dev->dev, "designware-i2s: unsupported PCM fmt");
+ 		return -EINVAL;
+ 	}
+-
+-	dev->ccr |= (1<<5) | (3<<8);//standard i2s format and dma_tx_en||dma_rx_en
+-
+-	if (dev->tdm_slots)
+-		config->data_width = 32;
++	ret = k230_i2s_rust_format(params_width(params), &format);
++	if (ret)
++		return ret;
++	config->data_width = format.slot_bits;
++	dev->xfer_resolution = format.resolution;
++	dev->ccr = format.clock_control;
++	dev->capture_dma_data.dt.addr_width = format.dma_bytes;
++	dev->play_dma_data.dt.addr_width = format.dma_bytes;
+ 
+ 	config->chan_nr = params_channels(params);
+ 
+@@ -374,30 +220,35 @@
+ }
+ 
+ static int dw_i2s_trigger(struct snd_pcm_substream *substream,
+-		int cmd, struct snd_soc_dai *dai)
++			  int cmd, struct snd_soc_dai *dai)
+ {
+ 	struct dw_i2s_dev *dev = snd_soc_dai_get_drvdata(dai);
+-	int ret = 0;
++	unsigned long flags;
++	bool start;
+ 
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+ 	case SNDRV_PCM_TRIGGER_RESUME:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+-		dev->active++;
+-		i2s_start(dev, substream);
+-		break;
+-
++		start = true;
++		break;
+ 	case SNDRV_PCM_TRIGGER_STOP:
+ 	case SNDRV_PCM_TRIGGER_SUSPEND:
+ 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
+-		dev->active--;
+-		i2s_stop(dev, substream);
++		start = false;
+ 		break;
+ 	default:
+-		ret = -EINVAL;
+-		break;
+-	}
+-	return ret;
++		return -EINVAL;
++	}
++
++	spin_lock_irqsave(&dev->trigger_lock, flags);
++	dev->active += start ? 1 : -1;
++	k230_i2s_rust_trigger(dev->i2s_base,
++			    substream->stream == SNDRV_PCM_STREAM_CAPTURE, start,
++			    !dev->active, dev->use_pio || dev->is_jh7110,
++			    dev->config.chan_nr, dev->tdm_slots, dev->frame_offset);
++	spin_unlock_irqrestore(&dev->trigger_lock, flags);
++	return 0;
+ }
+ 
+ static int dw_i2s_set_fmt(struct snd_soc_dai *cpu_dai, unsigned int fmt)
+@@ -943,11 +794,14 @@
+ 	if (!dev)
+ 		return -ENOMEM;
+ 
++	spin_lock_init(&dev->trigger_lock);
++
+ 	dw_i2s_dai = devm_kzalloc(&pdev->dev, sizeof(*dw_i2s_dai), GFP_KERNEL);
+ 	if (!dw_i2s_dai)
+ 		return -ENOMEM;
+ 
+ 	dw_i2s_dai->ops = &dw_i2s_dai_ops;
++	dev_info(&pdev->dev, "K230 Rust I2S format, FIFO and trigger active\n");
+ 
+ 	dev->i2s_base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+ 	if (IS_ERR(dev->i2s_base))
+--- a/sound/soc/dwc_canaan/canaan-local.h
++++ b/sound/soc/dwc_canaan/canaan-local.h
+@@ -13,6 +13,7 @@
+ #include <linux/device.h>
+ #include <linux/types.h>
+ #include <sound/dmaengine_pcm.h>
++#include <linux/spinlock.h>
+ #include <sound/pcm.h>
+ #include <sound/designware_i2s.h>
+ 
+@@ -113,6 +114,7 @@
+ 	struct clk *clk;
+ 	struct reset_control *reset;
+ 	int active;
++	spinlock_t trigger_lock;
+ 	unsigned int capability;
+ 	unsigned int quirks;
+ 	unsigned int i2s_reg_comp1;
+--- a/sound/soc/dwc_canaan/Makefile
++++ b/sound/soc/dwc_canaan/Makefile
+@@ -2,5 +2,17 @@
+ # SYNOPSYS Platform Support
+ obj-$(CONFIG_CANAAN_SND_DESIGNWARE_I2S) += canaan-designware_i2s.o
+ 
+-canaan-designware_i2s-y := canaan-dwc-i2s.o
++canaan-designware_i2s-y := canaan-dwc-i2s.o k230-i2s-rust.o
+ canaan-designware_i2s-$(CONFIG_CANAAN_SND_DESIGNWARE_PCM) += canaan-dwc-pcm.o
++
++targets += k230-i2s-rust.o
++
++quiet_cmd_k230_i2s_rust = RUSTC   $@
++      cmd_k230_i2s_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_i2s_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-audio-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-i2s-rust.o: $(src)/k230-i2s-rust.rs $(src)/k230-audio-rust.lds FORCE
++	$(call if_changed,k230_i2s_rust)
+--- a/sound/soc/codecs/inno_k230_reg.c
++++ b/sound/soc/codecs/inno_k230_reg.c
+@@ -5,6 +5,7 @@
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/delay.h>
++#include <linux/mutex.h>
+ 
+ struct acodec_sound_values {
+ 	unsigned int gain_micl;
+@@ -140,629 +141,70 @@
+ }
+ 
+ static bool g_powerup_init;
++static DEFINE_MUTEX(k230_codec_sequence_lock);
++static bool g_adc_sound_init;
++static bool g_dac_sound_init;
++
++extern void k230_codec_rust_power_up(void __iomem *base);
++extern void k230_codec_rust_prepare(void __iomem *base, bool capture, u32 mode,
++				   u32 bits);
++extern void k230_codec_rust_finish(void __iomem *base, bool capture);
++
++u32 k230_codec_read32(void __iomem *base, u32 offset);
++void k230_codec_write32(void __iomem *base, u32 offset, u32 value);
++void k230_codec_delay_ms(u32 delay);
++
++u32 k230_codec_read32(void __iomem *base, u32 offset)
++{
++	return readl(base + offset);
++}
++
++void k230_codec_write32(void __iomem *base, u32 offset, u32 value)
++{
++	writel(value, base + offset);
++}
++
++void k230_codec_delay_ms(u32 delay)
++{
++	msleep(delay);
++}
++
+ void audio_codec_powerup_init(void)
+ {
+-	union reg_29_t reg29;
+-	union reg_2c_t reg2c;
+-	union reg_21_t reg21;
+-	union reg_20_t reg20;
+-	union reg_0_t reg0;
+-	int i = 0;
+-
+-	if (g_powerup_init)
+-		return;
+-
+-	g_powerup_init = true;
+-
+-	// 0.reset the audio codec
+-	reg0.reg_data = readl(&audio_codec_reg->reg_00);
+-	reg0.reg_0.sys_bstn = 0;
+-	reg0.reg_0.digcore_bstn = 0;
+-#if AUDIO_ENABLE_BIST
+-	reg0.reg_0.bist_bstn = 0;
+-#endif
+-	writel(reg0.reg_data, &audio_codec_reg->reg_00);
+-	// printf("===========reset audio codec\n");
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	reg0.reg_data = readl(&audio_codec_reg->reg_00);
+-	reg0.reg_0.sys_bstn = 1;
+-// reg0.reg_0.digcore_bstn = 1;
+-#if AUDIO_ENABLE_BIST
+-	reg0.reg_0.bist_bstn = 1;
+-#endif
+-	writel(reg0.reg_data, &audio_codec_reg->reg_00);
+-	// printf("===========work audio codec\n");
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 1.Configure the register POP_CTRL_DACL[1:0] 0x29[5:4] to 2’b01,
+-	//to setup the output dc voltage of DAC left channel.
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.pop_ctrl_dacl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 1.Configure the register POP_CTRL_DACR[1:0] 0x2c[5:4] to 2’b01,
+-	//to setup the output dc voltage of DAC right channel.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.pop_ctrl_dacr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 2.Configure the register SEL_VREF[7:0] reg0x21[7:0] to 8’b000_0001.
+-	reg21.reg_data = readl(&audio_codec_reg->reg_21);
+-	reg21.reg_21.sel_vref = 1;
+-	writel(reg21.reg_data, &audio_codec_reg->reg_21);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 3.Supply the power of the analog part .
+-
+-	// 4.Configure the register EN_VREF reg0x20[6] to 1 to setup reference voltage
+-	reg20.reg_data = readl(&audio_codec_reg->reg_20);
+-	reg20.reg_20.en_vref = 1;
+-	writel(reg20.reg_data, &audio_codec_reg->reg_20);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 5.Change the register SEL_VREF[7:0] reg0x21[7:0] :
+-	// configure the reg0x21[7:0] to 7’b1111_1111 directly.
+-
+-	//reg21.reg_data = readl(&audio_codec_reg->reg_21);
+-	//reg21.reg_21.sel_vref = 0xff;
+-	//writel(reg21.reg_data, &audio_codec_reg->reg_21);
+-	//msleep(20);
+-
+-	for (i = 0; i < 8; i++) {
+-		reg21.reg_data = readl(&audio_codec_reg->reg_21);
+-
+-		if (i == 0)
+-			reg21.reg_21.sel_vref = 0x1;
+-		else if (i == 1)
+-			reg21.reg_21.sel_vref = 0x3;
+-		else if (i == 2)
+-			reg21.reg_21.sel_vref = 0x7;
+-		else if (i == 3)
+-			reg21.reg_21.sel_vref = 0xf;
+-		else if (i == 4)
+-			reg21.reg_21.sel_vref = 0x1f;
+-		else if (i == 5)
+-			reg21.reg_21.sel_vref = 0x3f;
+-		else if (i == 6)
+-			reg21.reg_21.sel_vref = 0x7f;
+-		else if (i == 7)
+-			reg21.reg_21.sel_vref = 0xff;
+-
+-		writel(reg21.reg_data, &audio_codec_reg->reg_21);
+-		msleep(AUDIO_REG_CONFIG_LONG_DELAY);
++	mutex_lock(&k230_codec_sequence_lock);
++	if (!g_powerup_init) {
++		k230_codec_rust_power_up((void __iomem *)audio_codec_reg);
++		g_powerup_init = true;
+ 	}
+-
+-	// 6.Wait until the voltage of VCM keeps stable at the AVDD/2.
+-
+-	// 7.Configure the register SEL_VREF[7:0] reg0x21[7:0] to the
+-	//appropriate value(except 7’b0000_00000) for reducing power
+-	reg21.reg_data = readl(&audio_codec_reg->reg_21);
+-	reg21.reg_21.sel_vref = 0x02;
+-	writel(reg21.reg_data, &audio_codec_reg->reg_21);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	//msleep(2000); //delay  to prevent ADC from generating noise
+-}
+-
+-static int audio_reset_micbias(void)
+-{
+-	int delay_milli_sec = 100;
+-	//acodec_err_trace("=========audio_reset_micbias:%d ms\n",delay_milli_sec);
+-	union reg_20_t reg20;
+-
+-	reg20.reg_data = readl(&audio_codec_reg->reg_20);
+-	reg20.reg_20.en_micbias = 0;
+-	writel(reg20.reg_data, &audio_codec_reg->reg_20);
+-	msleep(delay_milli_sec);
+-
+-	reg20.reg_data = readl(&audio_codec_reg->reg_20);
+-	reg20.reg_20.en_micbias = 1;
+-	writel(reg20.reg_data, &audio_codec_reg->reg_20);
+-
+-	return 0;
+-}
+-
+-// #define ACODEC_ADC_CHANNEL 5
+-// static bool  g_hp_insert_det = false;
+-// static void _check_adc_hp_thread(void *parameter)
+-// {
+-//     rt_adc_device_t adc_dev;
+-//     rt_uint32_t reg_value = 0;
+-
+-//     while(1)
+-//     {
+-//         adc_dev = (rt_adc_device_t)rt_device_find("adc");
+-//         if (adc_dev == RT_NULL)
+-//         {
+-//             acodec_err_trace("rt_device_find adc failed\n");
+-//             msleep(500);
+-//             continue;
+-//         }
+-//         rt_adc_enable(adc_dev, ACODEC_ADC_CHANNEL);
+-//         break;
+-//     }
+-
+-//     bool  first_check = true;
+-//     while(1)
+-//     {
+-//         reg_value = rt_adc_read(adc_dev, ACODEC_ADC_CHANNEL);
+-//         if (reg_value > 100)
+-//         {
+-//             if (first_check)
+-//             {
+-//                 g_hp_insert_det = true;
+-//                 audio_codec_adc_hp_work(g_hp_insert_det);
+-//                 first_check = false;
+-//             }
+-//             else
+-//             {
+-//                 if (!g_hp_insert_det)
+-//                 {
+-//                     g_hp_insert_det = true;
+-//                     audio_codec_adc_hp_work(g_hp_insert_det);
+-//                 }
+-//             }
+-//         }
+-//         else
+-//         {
+-//             if (first_check)
+-//             {
+-//                 g_hp_insert_det = false;
+-//                 audio_codec_adc_hp_work(g_hp_insert_det);
+-//                 first_check = false;
+-//             }
+-//             else
+-//             {
+-//                 if (g_hp_insert_det)
+-//                 {
+-//                     g_hp_insert_det = false;
+-//                     audio_codec_adc_hp_work(g_hp_insert_det);
+-//                 }
+-//             }
+-//         }
+-//         msleep(500);
+-//     }
+-// }
+-
+-static bool g_adc_sound_init;
++	mutex_unlock(&k230_codec_sequence_lock);
++}
++
+ void audio_codec_adc_init(enum k_i2s_work_mode mode, unsigned int i2s_ws)
+ {
+-	union reg_24_t reg24;
+-	union reg_27_t reg27;
+-	union reg_20_t reg20;
+-	union reg_23_t reg23;
+-	union reg_26_t reg26;
+-	union reg_25_t reg25;
+-	union reg_28_t reg28;
+-	union reg_4_t reg4;
+-	//reg_8_t reg8;
+-	//reg_9_t reg9;
+-	//reg_2_t reg2;
+-	union reg_0_t reg0;
+-
+-	// 1.Configure the register MUTE_MICL 0x24[7] to 1,
+-	// to end the mute station of the left ADC channel.
+-	reg24.reg_data = readl(&audio_codec_reg->reg_24);
+-	reg24.reg_24.mute_micl = 1;
+-	writel(reg24.reg_data, &audio_codec_reg->reg_24);
+-	msleep(AUDIO_REG_CONFIG_LONG2_DELAY);
+-
+-	// 1.Configure the register MUTE_MICR 0x27[7] to 1,
+-	// to end the mute station of the left ADC channel
+-	reg27.reg_data = readl(&audio_codec_reg->reg_27);
+-	reg27.reg_27.mute_micr = 1;
+-	writel(reg27.reg_data, &audio_codec_reg->reg_27);
+-	msleep(AUDIO_REG_CONFIG_LONG2_DELAY);
+-
+-	// 2.Configure the register EN_IBIAS_ADC 0x20[5] to 1,
+-	// to enable the current source of ADC.
+-	reg20.reg_data = readl(&audio_codec_reg->reg_20);
+-	reg20.reg_20.en_ibias_adc = 1;
+-	reg20.reg_20.en_micbias = 1;
+-	writel(reg20.reg_data, &audio_codec_reg->reg_20);
+-	msleep(AUDIO_REG_CONFIG_LONG2_DELAY);
+-
+-	// 3.Configure the register EN_BUF_ADCL 0x23[7] to 1,
+-	// to enable the reference voltage buffer in ADC left channel.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.en_buf_adcl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 3.Configure the register EN_BUF_ADCR 0x26[7] to 1,
+-	// to enable the reference voltage buffer in ADC right channel.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.en_buf_adcr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 4.Configure the register EN_MICL 0x23[6] to 1,
+-	// to enable the MIC module in ADC left channel.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.en_micl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 4.Configure the register EN_MICR 0x26[6] to 1,
+-	// to enable the MIC module in ADC right channel.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.en_micr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 5.Configure the register EN_ALCL 0x23[5] to 1,
+-	// to enable the ALC module in ADC left channel
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.en_alcl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 5.Configure the register EN_ALCR 0x26[5] to 1,
+-	// to enable the ALC module in ADC right channel.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.en_alcr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 6.Configure the register EN_CLK_ADCL 0x23[4] to 1,
+-	// to enable the clock module in ADC left channel.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.en_clk_adcl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 6.Configure the register EN_CLK_ADCR 0x26[4] to 1,
+-	// to enable the clock module in ADC right channel.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.en_clk_adcr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 7.Configure the register EN_ADCL 0x23[3] to 1,
+-	// to enable the ADC module in ADC left channel.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.en_adcl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 7.Configure the register EN_ADCR 0x26[3] to 1,
+-	// to enable the ADC module in ADC right channel.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.en_adcr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	//////////////////////////////////////////////////////////////////////////
+-	// i2s rx word length
+-
+-	reg4.reg_data = readl(&audio_codec_reg->reg_04);
+-	if (i2s_ws == 24) {
+-		// reg4.reg_4.i2s_rx_wl = 3;//32
+-		reg4.reg_4.i2s_rx_wl = 2; // 24
+-	} else if (i2s_ws == 16) {
+-		reg4.reg_4.i2s_rx_wl = 0; // 16
+-	} else if (i2s_ws == 32) {
+-		reg4.reg_4.i2s_rx_wl = 3; //32
+-	}
+-
+-	writel(reg4.reg_data, &audio_codec_reg->reg_04);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// i2s rx fmt
+-	reg4.reg_data = readl(&audio_codec_reg->reg_04);
+-	if (mode == K_STANDARD_MODE)
+-		reg4.reg_4.i2s_rx_fmt = 2;
+-	else if (mode == K_RIGHT_JUSTIFYING_MODE)
+-		reg4.reg_4.i2s_rx_fmt = 0;
+-	else if (mode == K_LEFT_JUSTIFYING_MODE)
+-		reg4.reg_4.i2s_rx_fmt = 1;
+-
+-	writel(reg4.reg_data, &audio_codec_reg->reg_04);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-#if AUDIO_ADC_MIX
+-	reg2.reg_data = readl(&audio_codec_reg->reg_02);
+-
+-	// reg2.reg_2.i2s_tx_datsel = 2;//mix right data
+-	reg2.reg_2.i2s_tx_datsel = 1; // mix left data
+-	writel(reg2.reg_data, &audio_codec_reg->reg_02);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-#endif
+-
+-	/////////////////////////////////////////////////////////////////////////////
+-
+-	// 8.Configure the register INITIAL_ADCL 0x23[2] to 1,
+-	//to end the initialization of the ADCL module.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.initial_adcl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 8.Configure the register INITIAL_ADCR 0x26[2] to 1,
+-	// to end the initialization of the ADCR module.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.initial_adcr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 9.Configure the register INITIAL_ALCL 0x23[1] to 1,
+-	// to end the initialization of the left ALC module.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.initial_alcl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 9.Configure the register INITIAL_ALCR 0x26[1] to 1,
+-	// to end the initialization of the right ALC module.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.initial_alcr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 10.Configure the register INITIAL_MICL 0x23[0] to 1,
+-	// to end the initialization of theleft MIC module.
+-	reg23.reg_data = readl(&audio_codec_reg->reg_23);
+-	reg23.reg_23.initial_micl = 1;
+-	writel(reg23.reg_data, &audio_codec_reg->reg_23);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 10.Configure the register INITIAL_MICR 0x26[0] to 1,
+-	// to end the initialization of the right MIC module.
+-	reg26.reg_data = readl(&audio_codec_reg->reg_26);
+-	reg26.reg_26.initial_micr = 1;
+-	writel(reg26.reg_data, &audio_codec_reg->reg_26);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-    //11.Configure the register MUTE_MICL 0x24[7] to 1,
+-	// to end the mute station of the ADC left channel.
+-    // reg24.reg_data = readl(&audio_codec_reg->reg_24);
+-    // reg24.reg_24.mute_micl = 1;
+-    // writel(reg24.reg_data,&audio_codec_reg->reg_24);
+-
+-    //11.Configure the register MUTE_MICR 0x27[7] to 1,
+-	//to end the mute station of the ADC right channel.
+-    // reg27.reg_data = readl(&audio_codec_reg->reg_27);
+-    // reg27.reg_27.mute_micr = 1;
+-    // writel(reg27.reg_data,&audio_codec_reg->reg_27);
+-
++	void __iomem *base = (void __iomem *)audio_codec_reg;
++
++	mutex_lock(&k230_codec_sequence_lock);
++	k230_codec_rust_prepare(base, true, mode, i2s_ws);
+ 	if (!g_adc_sound_init) {
+ 		_reset_adc_sound();
+ 		g_adc_sound_init = true;
+ 	}
+-
+-	// 14.Configure the register EN_ZeroDET_ADCL 0x25[1] to 1,
+-	// to enable the zerocrossing detection function in ADC left channel.
+-	reg25.reg_data = readl(&audio_codec_reg->reg_25);
+-	reg25.reg_25.en_zerodet_adcl = 1;
+-	writel(reg25.reg_data, &audio_codec_reg->reg_25);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 14.Configure the register EN_ZeroDET_ADCR 0x28[1] to 1,
+-	// to enable the zerocrossing detection function in ADC right channel
+-	reg28.reg_data = readl(&audio_codec_reg->reg_28);
+-	reg28.reg_28.en_zerodet_adcr = 1;
+-	writel(reg28.reg_data, &audio_codec_reg->reg_28);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	reg0.reg_data = readl(&audio_codec_reg->reg_00);
+-	reg0.reg_0.digcore_bstn = 1;
+-	writel(reg0.reg_data, &audio_codec_reg->reg_00);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// if (0 == g_check_hp_thread)
+-	// {
+-	//     g_check_hp_thread = rt_thread_create("acodec_hp", _check_adc_hp_thread,
+-	//	RT_NULL, 1024*10, 10,10);
+-	//     rt_thread_startup(g_check_hp_thread);
+-	// }
+-
+-	audio_reset_micbias();
+-}
+-
+-static bool g_dac_sound_init;
++	k230_codec_rust_finish(base, true);
++	mutex_unlock(&k230_codec_sequence_lock);
++}
++
+ void audio_codec_dac_init(enum k_i2s_work_mode mode, unsigned int i2s_ws)
+ {
+-	union reg_20_t reg20;
+-	union reg_29_t reg29;
+-	union reg_2c_t reg2c;
+-	union reg_2a_t reg2a;
+-	union reg_2d_t reg2d;
+-	//reg_2b_t reg2b;
+-	//reg_2e_t reg2e;
+-	union reg_2_t reg2;
+-	union reg_3_t reg3;
+-	//reg_1_t reg1;
+-	//reg_6_t reg6;
+-	//reg_7_t reg7;
+-	union reg_0_t reg0;
+-
+-	// 1.Configure the register EN_IBIAS_DAC 0x20[4] to 1, to enable the current source of DAC.
+-	reg20.reg_data = readl(&audio_codec_reg->reg_20);
+-	reg20.reg_20.en_ibias_dac = 1;
+-	writel(reg20.reg_data, &audio_codec_reg->reg_20);
+-	msleep(AUDIO_REG_CONFIG_LONG2_DELAY);
+-
+-	// 2.Configure the register EN_BUF_DACL 0x29[6] to 1,
+-	// to enable the reference voltage buffer of the DAC left channel
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.en_buf_dacl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 2.Configure the register EN_BUF_DACR 0x2c[6] to 1,
+-	// to enable the reference voltage buffer of the DAC right channel.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.en_buf_dacr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 3.Configure the register POP_CTRL_DACL<1:0> 0x29[5:4] to 2’b10,
+-	// to enable POP sound in the DAC left channel.
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.pop_ctrl_dacl = 2;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 3.Configure the register POP_CTRL_DACR<1:0> 0x2c[5:4] to 2’b10,
+-	// to enable POP sound in the DAC right channel
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.pop_ctrl_dacr = 2;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 4.Configure the register EN_HPOUTL 0x2a[5] to 1,
+-	// to enable the HPDRV module in  the DAC left channel
+-	reg2a.reg_data = readl(&audio_codec_reg->reg_2a);
+-	reg2a.reg_2a.en_hpoutl = 1;
+-	writel(reg2a.reg_data, &audio_codec_reg->reg_2a);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 4.Configure the register EN_HPOUTR 0x2d[5] to 1,
+-	// to enable the HPDRV module in the DAC right channel
+-	reg2d.reg_data = readl(&audio_codec_reg->reg_2d);
+-	reg2d.reg_2d.en_hpoutr = 1;
+-	writel(reg2d.reg_data, &audio_codec_reg->reg_2d);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-#if AUDIO_ENABLE_BIST
+-	reg7.reg_data = readl(&audio_codec_reg->reg_07);
+-	reg7.reg_7.dacl_bist_sel = 1;
+-	reg7.reg_7.dacr_bist_sel = 1;
+-	writel(reg7.reg_data, &audio_codec_reg->reg_07);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-#endif
+-
+-	// 5.Configure the register INITIAL_HPOUTL 0x2a[4] to 1,
+-	// to end the initialization of the HPDRV module in the DAC left channel.
+-	reg2a.reg_data = readl(&audio_codec_reg->reg_2a);
+-	reg2a.reg_2a.initial_hpoutl = 1;
+-	writel(reg2a.reg_data, &audio_codec_reg->reg_2a);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 5.Configure the register INITIAL_HPOUTR 0x2d[4] to 1,
+-	// to end the initialization of the HPDRV module in the DAC right channel.
+-	reg2d.reg_data = readl(&audio_codec_reg->reg_2d);
+-	reg2d.reg_2d.initial_hpoutr = 1;
+-	writel(reg2d.reg_data, &audio_codec_reg->reg_2d);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 6.Configure the register EN_VREF_DACL 0x29[3] to 1,
+-	// to enable the reference voltage of DACL module
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.en_vref_dacl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 6.Configure the register EN_VREF_DACR 0x2c[3] to 1,
+-	// to enable the reference voltage of DACR module.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.en_vref_dacr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 7.Configure the register EN_CLK_DACL 0x29[2] to 1,
+-	// to enable the clock module of DACL module.
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.en_clk_dacl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 7.Configure the register EN_CLK_DACR 0x2c[2] to 1,
+-	// to enable the clock module of DACR module.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.en_clk_dacr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 8.Configure the register EN_DACL 0x29[1] to 1,
+-	// to enable the DACL module.
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.en_dacl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 8.Configure the register EN_DACR 0x2c[1] to 1,
+-	// to enable the DACR module.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.en_dacr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	//////////////////////////////////////////////////////////////////////////////////////////
+-	// i2s tx word length
+-	reg2.reg_data = readl(&audio_codec_reg->reg_02);
+-
+-	if (i2s_ws == 24)
+-		reg2.reg_2.i2s_tx_wl = 2; // valid 24 bit
+-	else if (i2s_ws == 16)
+-		reg2.reg_2.i2s_tx_wl = 0; // valid 16 bit
+-	else if (i2s_ws == 32)
+-		reg2.reg_2.i2s_tx_wl = 3; //valid 32 bit
+-
+-	//reg2.reg_2.i2s_tx_datsel = 2;
+-	writel(reg2.reg_data, &audio_codec_reg->reg_02);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// i2s tx fmt
+-	reg2.reg_data = readl(&audio_codec_reg->reg_02);
+-	if (mode == K_STANDARD_MODE)
+-		reg2.reg_2.i2s_tx_fmt = 2;
+-	else if (mode == K_RIGHT_JUSTIFYING_MODE)
+-		reg2.reg_2.i2s_tx_fmt = 0;
+-	else if (mode == K_LEFT_JUSTIFYING_MODE)
+-		reg2.reg_2.i2s_tx_fmt = 1;
+-
+-	writel(reg2.reg_data, &audio_codec_reg->reg_02);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	reg3.reg_data = readl(&audio_codec_reg->reg_03);
+-	reg3.reg_3.i2s_tx_len = 3; // 32 bit
+-	writel(reg3.reg_data, &audio_codec_reg->reg_03);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	////////////////////////////////////////////////////////////////////////////////
+-
+-	// 9.Configure the register INITIAL_DACL 0x29[0] to 1,
+-	// to end the initialization of the DACL module.
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.initial_dacl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 9.Configure the register INITIAL_DACR 0x2c[0] to 1,
+-	// to end the initialization of the DACR module.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.initial_dacr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 10.Configure the register MUTE_HPOUTL 0x29[7] to 1,
+-	// to end the mute station of the HPDRV module in the DAC left channel
+-	reg29.reg_data = readl(&audio_codec_reg->reg_29);
+-	reg29.reg_29.mute_hpoutl = 1;
+-	writel(reg29.reg_data, &audio_codec_reg->reg_29);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
+-	// 10.Configure the register MUTE_HPOUTR 0x2c[7] to 1,
+-	// to end the mute station of the HPDRV module in the DAC right channel.
+-	reg2c.reg_data = readl(&audio_codec_reg->reg_2c);
+-	reg2c.reg_2c.mute_hpoutr = 1;
+-	writel(reg2c.reg_data, &audio_codec_reg->reg_2c);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
+-
++	void __iomem *base = (void __iomem *)audio_codec_reg;
++
++	mutex_lock(&k230_codec_sequence_lock);
++	k230_codec_rust_prepare(base, false, mode, i2s_ws);
+ 	if (!g_dac_sound_init) {
+ 		_reset_dac_sound();
+ 		g_dac_sound_init = true;
+ 	}
+-
+-	reg0.reg_data = readl(&audio_codec_reg->reg_00);
+-	reg0.reg_0.digcore_bstn = 1;
+-	writel(reg0.reg_data, &audio_codec_reg->reg_00);
+-	msleep(AUDIO_REG_CONFIG_NORMAL_DELAY);
++	k230_codec_rust_finish(base, false);
++	mutex_unlock(&k230_codec_sequence_lock);
+ }
+ 
+ static int convert_adc_gain(unsigned int gain, unsigned int *reg_val)
+--- a/sound/soc/codecs/inno_k230.c
++++ b/sound/soc/codecs/inno_k230.c
+@@ -408,19 +408,23 @@
+ 	return 0;
+ }
+ 
++extern u32 k230_codec_rust_mclk(u32 sample_rate);
++
+ static int k230_inno_codec_dai_hw_params(struct snd_pcm_substream *substream,
+ 					 struct snd_pcm_hw_params *hw_params,
+ 					 struct snd_soc_dai *dai)
+ {
+ 	struct k230_inno_codec_priv *priv = snd_soc_dai_get_drvdata(dai);
+ 	uint32_t i2s_ws = 16;
+-	uint32_t sample_rate = 0;
++	u32 mclk;
+ 	uint32_t chn_cnt = 0;
+ 	int ret = 0;
+ 	struct snd_soc_component *component = dai->component;
+ 
+ 	//clock init
+-	sample_rate = params_rate(hw_params);
++	mclk = k230_codec_rust_mclk(params_rate(hw_params));
++	if (!mclk)
++		return -EINVAL;
+ 	//adc or dac init
+ 	switch (params_format(hw_params)) {
+ 	case SNDRV_PCM_FORMAT_S16_LE:
+@@ -439,7 +443,7 @@
+ 
+ 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+ 		//adc clock init
+-		ret = clk_set_rate(priv->pclk_adc, sample_rate * 256);
++		ret = clk_set_rate(priv->pclk_adc, mclk);
+ 		//printk("=====inno codec adc clock(%d) init,ret:%d\n",sample_rate*256,ret);
+ 		if (ret) {
+ 			dev_err(priv->dev,
+@@ -450,7 +454,7 @@
+ 		audio_codec_adc_init(K_STANDARD_MODE, i2s_ws);
+ 	} else {
+ 		//dac clock init
+-		ret = clk_set_rate(priv->pclk_dac, sample_rate * 256);
++		ret = clk_set_rate(priv->pclk_dac, mclk);
+ 		//printk("=====inno codec dac clock(%d) init,ret:%d,i2s_ws:%d\n",
+ 		//sample_rate*256,ret,i2s_ws);
+ 		if (ret) {
+@@ -569,6 +573,7 @@
+ 
+ 	audio_codec_reg_init(priv->base);
+ 	audio_codec_powerup_init();
++	dev_info(&pdev->dev, "K230 Rust Inno codec power and stream sequencing active\n");
+ 
+ 	return 0;
+ }
+--- a/sound/soc/codecs/Makefile
++++ b/sound/soc/codecs/Makefile
+@@ -386,7 +386,7 @@
+ # Mux
+ snd-soc-simple-mux-objs := simple-mux.o
+ 
+-snd-soc-inno-k230_codec-objs := inno_k230_reg.o inno_k230.o
++snd-soc-inno-k230_codec-objs := inno_k230_reg.o inno_k230.o k230-codec-rust.o
+ 
+ obj-$(CONFIG_SND_SOC_88PM860X)	+= snd-soc-88pm860x.o
+ obj-$(CONFIG_SND_SOC_AB8500_CODEC)	+= snd-soc-ab8500-codec.o
+@@ -778,4 +778,15 @@
+ 
+ # Mux
+ obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
+-obj-$(CONFIG_SND_SOC_K230_INNO) += snd-soc-inno-k230_codec.o
+\ No newline at end of file
++obj-$(CONFIG_SND_SOC_K230_INNO) += snd-soc-inno-k230_codec.o
++targets += k230-codec-rust.o
++
++quiet_cmd_k230_codec_rust = RUSTC   $@
++      cmd_k230_codec_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_codec_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-audio-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-codec-rust.o: $(src)/k230-codec-rust.rs $(src)/k230-audio-rust.lds FORCE
++	$(call if_changed,k230_codec_rust)

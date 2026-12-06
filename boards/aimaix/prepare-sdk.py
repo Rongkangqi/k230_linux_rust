@@ -246,6 +246,21 @@ sdma_sources = (
 ))
 
 
+shutil.copyfile(Path(__file__).with_name("0084-k230-i2s-codec-rust.patch"),
+                kernel_patches / "0084-k230-i2s-codec-rust.patch")
+audio = driver.parent / "k230-audio"
+audio_sources = (
+    ("dwc_canaan/k230-i2s-rust.rs", audio / "i2s.rs"),
+    ("dwc_canaan/k230-audio-rust.lds", driver / "kernel.lds"),
+    ("codecs/k230-codec-rust.rs", audio / "codec.rs"),
+    ("codecs/k230-audio-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0085-k230-i2s-codec-rust-source.patch").write_text("".join(
+    new_kernel_file(f"sound/soc/{name}", source.read_text(encoding="utf-8"))
+    for name, source in audio_sources
+))
+
+
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=sdk, capture_output=True).returncode == 0
