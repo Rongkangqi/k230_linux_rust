@@ -2,6 +2,8 @@
 
 目标链路是 **GC2093 → VVCAM/ISP → AI2D → KPU → Rust 后处理 → AML020T**。本文记录如何从 SDK 的 C++ 示例起步、在 WSL 回放比较、把 Rust 应用打进 Linux 镜像，以及使用 LYNX 烧录。
 
+当前镜像的传感器、CSI/VVCAM 和 AML020T Rust 驱动分两轮完成，实测日志、镜像校验值与复现入口见 [媒体驱动迁移](rust-media.md)。
+
 ## 本次真机验证
 
 - AIMaix 镜像经 LYNX 写入 K230 eMMC 并完成重启。实测原始镜像 SHA-256 为 `84f1d2847954bb6a5fcbed6406dcc8bbab2e294c7c48726b965f51569974eef0`。重新构建时使用新产物的 `SHA256SUMS`。

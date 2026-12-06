@@ -1,0 +1,179 @@
+--- a/drivers/gpu/drm/panel/panel-canaan-universal.c
++++ b/drivers/gpu/drm/panel/panel-canaan-universal.c
+@@ -68,6 +68,8 @@
+ 	u32 init_set_v1_flag;
+ 
+ 	struct panel_cmd_seq *init_seq_v1;
++	const u8 *rust_seq;
++	size_t rust_seq_len;
+ };
+ 
+ static inline struct canaan_panel *
+@@ -121,6 +123,21 @@
+ 	return 0;
+ }
+ 
++extern int k230_aml020t_validate(const u8 *data, size_t size);
++extern int k230_aml020t_prepare(struct canaan_panel *ctx, const u8 *data, size_t size);
++int k230_aml_dcs_write(struct canaan_panel *ctx, const u8 *data, size_t size);
++void k230_aml_sleep_ms(u32 delay);
++
++int k230_aml_dcs_write(struct canaan_panel *ctx, const u8 *data, size_t size)
++{
++	return mipi_dsi_dcs_write_buffer(ctx->dsi, data, size);
++}
++
++void k230_aml_sleep_ms(u32 delay)
++{
++	panel_simple_sleep(delay);
++}
++
+ static int canaan_panel_prepare(struct drm_panel *panel)
+ {
+ 	struct canaan_panel *p = panel_to_canaan_panel(panel);
+@@ -142,6 +159,15 @@
+ 		// panel_simple_sleep(200);
+ 	}
+ 
++	if (p->rust_seq) {
++		int ret = k230_aml020t_prepare(p, p->rust_seq, p->rust_seq_len);
++
++		if (ret)
++			dev_err(p->panel.dev, "AML020T Rust DCS prepare failed: %d\n", ret);
++		else
++			dev_info_once(p->panel.dev, "AML020T Rust DCS sequence complete\n");
++		return ret;
++	}
+ 	if (p->init_set_v1_flag) {
+ 		// config screen
+ 		panel_simple_xfer_dsi_cmd_seq(p, p->init_seq_v1);
+@@ -284,6 +310,15 @@
+ 
+ 	// get screen data
+ 	data = of_get_property(np, "panel-init-sequence", &len);
++	if (of_device_is_compatible(np, "canaan,k230-aml020t")) {
++		if (!data || len <= 0 || k230_aml020t_validate(data, len))
++			return dev_err_probe(dev, -EINVAL, "invalid AML020T DCS sequence\n");
++		ctx->rust_seq = devm_kmemdup(dev, data, len, GFP_KERNEL);
++		if (!ctx->rust_seq)
++			return -ENOMEM;
++		ctx->rust_seq_len = len;
++		return 0;
++	}
+ 	if (data) {
+ 		ctx->init_seq_v1 = devm_kzalloc(dev, sizeof(*ctx->init_seq_v1),
+ 						GFP_KERNEL);
+@@ -374,6 +409,9 @@
+ 
+ static const struct of_device_id canaan_panel_of_match[] = {
+ 	{
++		.compatible = "canaan,k230-aml020t",
++	},
++	{
+ 		.compatible = "canaan,universal",
+ 	},
+ 	{}
+--- a/drivers/gpu/drm/canaan/canaan_dsi.c
++++ b/drivers/gpu/drm/canaan/canaan_dsi.c
+@@ -250,6 +250,33 @@
+ 	return 0;
+ }
+ 
++extern int k230_dsi_aml020t_write(struct canaan_dsi *dsi, u8 kind, u8 vc,
++				   const u8 *data, size_t size);
++extern u32 k230_dsi_lp_dividers(u32 phy_khz, u32 esc_mhz);
++int k230_dsi_header(struct canaan_dsi *dsi, u32 header);
++int k230_dsi_payload(struct canaan_dsi *dsi, u32 word);
++
++int k230_dsi_header(struct canaan_dsi *dsi, u32 header)
++{
++	return dw_mipi_dsi_gen_pkt_hdr_write(dsi, header);
++}
++
++int k230_dsi_payload(struct canaan_dsi *dsi, u32 word)
++{
++	u32 status;
++
++	dsi_write(dsi, DSI_GEN_PLD_DATA, word);
++	return readl_poll_timeout(dsi->base + DSI_CMD_PKT_STATUS, status,
++				  !(status & GEN_PLD_W_FULL), 1000,
++				  CMD_PKT_STATUS_TIMEOUT_US);
++}
++
++static bool canaan_dsi_is_aml020t(struct canaan_dsi *dsi)
++{
++	return dsi->device &&
++	       of_device_is_compatible(dsi->device->dev.of_node, "canaan,k230-aml020t");
++}
++
+ static int canaan_dsi_dcs_write_short(struct canaan_dsi *dsi,
+ 				      const struct mipi_dsi_msg *msg)
+ {
+@@ -414,7 +441,8 @@
+ 		to_div = 255;
+ 
+ 	// set lpdt div
+-	dsi_write(dsi, CLKMGR_CFG,
++	dsi_write(dsi, CLKMGR_CFG, canaan_dsi_is_aml020t(dsi) ?
++		  k230_dsi_lp_dividers(dsi->phy_freq, esc_rate) :
+ 		  TO_CLK_DIVISION(to_div) | TX_ESC_CLK_DIVISION(esc_div));
+ 	// set vcid
+ 	dsi_write(dsi, GEN_VCID, 0x303);
+@@ -711,6 +739,13 @@
+ 	if (ret < 0)
+ 		canaan_dsi_inst_abort(dsi);
+ 
++	if (canaan_dsi_is_aml020t(dsi) &&
++	    (msg->type == MIPI_DSI_DCS_SHORT_WRITE ||
++	     msg->type == MIPI_DSI_DCS_SHORT_WRITE_PARAM ||
++	     msg->type == MIPI_DSI_DCS_LONG_WRITE))
++		return k230_dsi_aml020t_write(dsi, msg->type, msg->channel,
++					     msg->tx_buf, msg->tx_len);
++
+ 	switch (msg->type) {
+ 	case MIPI_DSI_DCS_SHORT_WRITE:
+ 		ret = canaan_dsi_dcs_write_short(dsi, msg);
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -85,4 +85,18 @@
+ obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
+ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
+ obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
+-obj-$(CONFIG_DRM_PANEL_CANAAN_UNIVERSAL) += panel-canaan-universal.o
++obj-$(CONFIG_DRM_PANEL_CANAAN_UNIVERSAL) += panel-canaan-universal-driver.o
++panel-canaan-universal-driver-y := panel-canaan-universal.o k230-aml020t-rust.o
++
++targets += k230-aml020t-rust.o
++
++quiet_cmd_k230_media_rust = RUSTC   $@
++      cmd_k230_media_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_aml020t_rust --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-media-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-aml020t-rust.o: $(src)/k230-aml020t-rust.rs $(src)/k230-media-rust.lds FORCE
++	$(call if_changed,k230_media_rust)
++
+--- a/drivers/gpu/drm/canaan/Makefile
++++ b/drivers/gpu/drm/canaan/Makefile
+@@ -7,4 +7,18 @@
+ 		canaan_phy.o
+ 
+ obj-$(CONFIG_DRM_CANAAN) += canaan-drm.o
+-obj-$(CONFIG_DRM_CANAAN_DSI) += canaan_dsi.o
++obj-$(CONFIG_DRM_CANAAN_DSI) += canaan-k230-dsi.o
++canaan-k230-dsi-y := canaan_dsi.o k230-dsi-rust.o
++
++targets += k230-dsi-rust.o
++
++quiet_cmd_k230_media_rust = RUSTC   $@
++      cmd_k230_media_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_dsi_rust --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-media-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-dsi-rust.o: $(src)/k230-dsi-rust.rs $(src)/k230-media-rust.lds FORCE
++	$(call if_changed,k230_media_rust)
++

@@ -1,6 +1,6 @@
 # AIMaix 已编译设备树索引
 
-从实际 AIMaix 镜像的 DTB 导出。包括 /soc 的直接子节点、sysctl/security 的子节点。
+从实际 AIMaix 镜像的 DTB 导出。包括 /soc 的直接子节点、sysctl/security 子节点及 DSI 面板。
 直接子节点的 reg 使用「起址 + 长度」，较深节点显示未经地址翻译的原始单元。
 中断列为 DT 原始十六进制单元，需按中断控制器的 #interrupt-cells 解码。例如 I²C0 的 0x15 0x4 在本板表示 PLIC 源 21，电平高有效。
 status 缺省按 okay 显示。probe 结果和连线情况需在设备上检查。
@@ -57,6 +57,8 @@ status 缺省按 okay 显示。probe 结果和连线情况需在设备上检查�
 | `/soc/display-subsystem` | `canaan,display-subsystem` | — | — | okay |
 | `/soc/vo@90840000` | `canaan,k230-vo` | `0x90840000 + 0x10000` | `interrupts: 0x85 0x4` | okay |
 | `/soc/dsi@90850000` | `canaan,k230-mipi-dsi` | `0x90850000 + 0x1000` | — | okay |
+| `/soc/dsi@90850000/ports` | — | — | — | okay |
+| `/soc/dsi@90850000/panel@0` | `canaan,k230-aml020t canaan,universal` | `0x0` | — | okay |
 | `/soc/gnne@80400000` | `k230-gnne` | `0x80400000 + 0x800` | `interrupts: 0xbd 0x4` | okay |
 | `/soc/ai2d@80400c00` | `k230-ai2d` | `0x80400c00 + 0x400` | `interrupts: 0xbf 0x4` | okay |
 | `/soc/tsensor@91107000` | `canaan,k230-tsensor` | `0x91107000 + 0x800` | — | okay |

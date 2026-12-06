@@ -11,6 +11,7 @@
 | 从原理图找到 K230 的 Linux 驱动 | [SoC 控制器与板级接入](docs/controllers.md) · [实际镜像 DTB 节点索引](docs/aimaix-dtb.md) |
 | 从 RISC-V 指令、特权级学到 Rust 驱动 | [RISC-V 与 Rust 控制器实验](docs/riscv-rust.md) |
 | 编译 Rust I²C0 并上板检验 GC2093 | [I²C0 内核实现与真机记录](docs/rust-i2c0.md) |
+| 分两轮编译和烧录媒体驱动 | [GC2093、CSI/VVCAM 与 AML020T DRM/DSI](docs/rust-media.md) |
 | 查各控制器的接入与重构状态 | [控制器目录](https://github.com/Rongkangqi/k230_linux_rust/wiki/09-Controller-Catalog) |
 | 阅读检测应用、底层封装和板级补丁 | [apps/yolov8](apps/yolov8) · [boards/aimaix](boards/aimaix) |
 

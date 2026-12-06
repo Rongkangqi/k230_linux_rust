@@ -60,9 +60,17 @@ make -j"$jobs"
 bash "$repo/scripts/build-app.sh" "$sdk"
 make -j"$jobs"
 images="$sdk/output/$conf/images"
+target="$sdk/output/$conf/target"
 if ! grep -aFq 'canaan,k230-i2c-rust' "$images/k230-canmv-dongshanpi-lpddr4.dtb" ||
    ! grep -Eq '[[:space:]]k230_i2c_rust_irq$' "$sdk/output/$conf/build"/linux-*/System.map; then
     echo "The built kernel or DTB lacks IRQ-driven Rust I2C0. Use a fresh SDK build or rebuild its kernel from the prepared patches." >&2
+    exit 2
+fi
+if ! grep -aFq 'canaan,k230-aml020t' "$images/k230-canmv-dongshanpi-lpddr4.dtb" ||
+   ! grep -Eq '[[:space:]]k230_dsi_aml020t_write$' "$sdk/output/$conf/build"/linux-*/System.map ||
+   ! grep -aFq 'K230 CSI Rust PHY test-port' "$target/lib/modules/"*/updates/vvcam_mipi.ko ||
+   ! grep -aFq 'gc2093: Rust probe ok' "$target/usr/lib/libvvcam.so"; then
+    echo "The built image lacks the Rust camera or display components. Rebuild the kernel and VVCAM from the prepared patches." >&2
     exit 2
 fi
 cd "$images"

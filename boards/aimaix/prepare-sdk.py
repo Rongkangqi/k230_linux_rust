@@ -47,6 +47,7 @@ dts = f"""// SPDX-License-Identifier: GPL-2.0 OR MIT
 &mmc_sd0 {{ non-removable; }};
 
 &lcd {{
+	compatible = "canaan,k230-aml020t", "canaan,universal";
 	panel-dsi-lane = <2>;
 	canaan,lane-rate-mbps = <480>;
 	canaan,esc-clock-mhz = <10>;
@@ -151,6 +152,20 @@ rust_sources = (
 (kernel_patches / "0064-k230-rust-i2c0-source.patch").write_text("".join(
     new_kernel_file(f"drivers/i2c/busses/{name}", source.read_text(encoding="utf-8"))
     for name, source in rust_sources
+))
+
+shutil.copyfile(Path(__file__).with_name("0066-aml020t-rust-drm.patch"),
+                kernel_patches / "0066-aml020t-rust-drm.patch")
+display = driver.parent / "k230-display"
+drm_sources = (
+    ("panel/k230-aml020t-rust.rs", display / "aml020t.rs"),
+    ("canaan/k230-dsi-rust.rs", display / "dsi.rs"),
+    ("panel/k230-media-rust.lds", driver / "kernel.lds"),
+    ("canaan/k230-media-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0067-aml020t-rust-drm-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/gpu/drm/{name}", source.read_text(encoding="utf-8"))
+    for name, source in drm_sources
 ))
 
 def patch_applied(patch):

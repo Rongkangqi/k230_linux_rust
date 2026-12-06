@@ -75,7 +75,7 @@ def main():
     dtb = args.dtb
     print("# AIMaix 已编译设备树索引")
     print()
-    print("从实际 AIMaix 镜像的 DTB 导出。包括 /soc 的直接子节点、sysctl/security 的子节点。")
+    print("从实际 AIMaix 镜像的 DTB 导出。包括 /soc 的直接子节点、sysctl/security 子节点及 DSI 面板。")
     print("直接子节点的 reg 使用「起址 + 长度」，较深节点显示未经地址翻译的原始单元。")
     print("中断列为 DT 原始十六进制单元，需按中断控制器的 #interrupt-cells 解码。"
           "例如 I²C0 的 0x15 0x4 在本板表示 PLIC 源 21，电平高有效。")
@@ -89,7 +89,7 @@ def main():
     soc_enabled = inspect(dtb, "/soc")[3]
     for name in children(dtb, "/soc"):
         enabled = row(dtb, "/soc", name, soc_enabled)
-        if name in ("sysctl", "security"):
+        if name in ("sysctl", "security") or name.startswith("dsi@"):
             path = "/soc/" + name
             for child in children(dtb, path):
                 row(dtb, path, child, enabled)
