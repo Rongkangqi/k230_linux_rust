@@ -1,0 +1,990 @@
+--- a/buildroot-overlay/package/vvcam/src/gc2093.c
++++ b/buildroot-overlay/package/vvcam/src/gc2093.c
+@@ -1,5 +1,4 @@
+ #include "common.h"
+-#include <endian.h>
+ #include <string.h>
+ #include <vvcam_sensor.h>
+ #include <stdio.h>
+@@ -7,12 +6,8 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <errno.h>
+-#include <sys/ioctl.h>
+-#include <linux/i2c-dev.h>
+-#include <linux/i2c.h>
+ #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
+ 
+-#define GC2093_I2C_SLAVE_ADDRESS (ctx->slave_addr)
+ #define CHECK_ERROR(x) if(x){printf("error f=%s l=%d \n",__func__, __LINE__); return -1;}
+ 
+ #define GC2093_REG_CHIP_ID_H                                0x03f0
+@@ -178,73 +173,38 @@
+     return 0;
+ }
+ 
+-static int gc2093_read_chip_id(struct gc2093_ctx *sensor, uint32_t *chip_id);
+-
+-static int read_reg(struct gc2093_ctx* ctx, uint16_t addr, uint8_t* value) {
+-    struct i2c_msg msg[2];
+-    struct i2c_rdwr_ioctl_data data;
+-
+-    addr = htobe16(addr);
+-    msg[0].addr = GC2093_I2C_SLAVE_ADDRESS;
+-    msg[0].buf = (uint8_t*)&addr;
+-    msg[0].len = 2;
+-    msg[0].flags = 0;
+-
+-    msg[1].addr = GC2093_I2C_SLAVE_ADDRESS;
+-    msg[1].buf = value;
+-    msg[1].len = 1;
+-    msg[1].flags = I2C_M_RD;
+-
+-    data.msgs = msg;
+-    data.nmsgs = 2;
+-
+-    int ret = ioctl(ctx->i2c, I2C_RDWR, &data);
+-    if (ret != 2) {
+-        fprintf(stderr, "gc2093: i2c read reg %04x error %d(%s)\n", be16toh(addr), errno, strerror(errno));
+-        return -1;
+-    }
+-
++extern int k230_gc2093_probe(int fd);
++extern int k230_gc2093_read(int fd, uint8_t address, uint16_t reg, uint8_t *out);
++extern int k230_gc2093_write(int fd, uint8_t address, uint16_t reg, uint8_t value);
++
++static int read_reg(struct gc2093_ctx *ctx, uint16_t reg, uint8_t *value)
++{
++    if (k230_gc2093_read(ctx->i2c, ctx->slave_addr, reg, value)) {
++        fprintf(stderr, "gc2093: Rust I2C read failed at reg %04x\n", reg);
++        return -1;
++    }
+     return 0;
+ }
+ 
+-static int write_reg(struct gc2093_ctx* ctx, uint16_t addr, uint8_t value) {
+-    uint8_t buffer[3];
+-
+-    buffer[0] = (addr >> 8) & 0xff;
+-    buffer[1] = (addr >> 0) & 0xff;
+-    buffer[2] = value;
+-    if (write(ctx->i2c, buffer, 3) != 3) {
+-        fprintf(stderr, "gc2093: i2c write reg %04x error %d(%s)\n", addr, errno, strerror(errno));
+-        return -1;
+-    }
+-    // printf("gc2093 w %04x %02x\n", addr, value);
++static int write_reg(struct gc2093_ctx *ctx, uint16_t reg, uint8_t value)
++{
++    if (k230_gc2093_write(ctx->i2c, ctx->slave_addr, reg, value)) {
++        fprintf(stderr, "gc2093: Rust I2C write failed at reg %04x\n", reg);
++        return -1;
++    }
+     return 0;
+ }
+ 
+-
+-static int open_i2c(struct gc2093_ctx* sensor) {
+-    char i2c_dev[32];
+-
+-    if (sensor->i2c < 0) {
+-        if (!sensor->slave_addr) {
+-            return gc2093_read_chip_id(sensor, NULL);
+-        }
+-        snprintf(i2c_dev, sizeof(i2c_dev), "/dev/i2c-%d", sensor->i2c_bus);
+-        sensor->i2c = open(i2c_dev, O_RDWR);
+-        if (sensor->i2c < 0) {
+-            perror("open i2c device");
+-            return -1;
+-        }
+-        if (ioctl(sensor->i2c, I2C_SLAVE_FORCE, sensor->slave_addr) < 0) {
+-            fprintf(stderr, "gc2093: select i2c-%u addr 0x%02x: %s\n",
+-                    sensor->i2c_bus, sensor->slave_addr, strerror(errno));
+-            close(sensor->i2c);
+-            sensor->i2c = -1;
+-            return -1;
+-        }
+-    }
+-
+-    return 0;
++static int gc2093_open_bus(const struct gc2093_ctx *sensor)
++{
++    char path[32];
++    int fd;
++
++    snprintf(path, sizeof(path), "/dev/i2c-%u", sensor->i2c_bus);
++    fd = open(path, O_RDWR);
++    if (fd < 0)
++        perror(path);
++    return fd;
+ }
+ 
+ static void gc2093_close_i2c(struct gc2093_ctx *sensor)
+@@ -257,36 +217,32 @@
+ 
+ static int gc2093_read_chip_id(struct gc2093_ctx *sensor, uint32_t *chip_id)
+ {
+-    static const uint8_t gc2093_addrs[] = {0x7e, 0x37};
+-    uint8_t id_h = 0;
+-    uint8_t id_l = 0;
+-    uint32_t id = 0;
+-    size_t i;
+-
+-    for (i = 0; i < ARRAY_SIZE(gc2093_addrs); i++) {
+-        gc2093_close_i2c(sensor);
+-        sensor->slave_addr = gc2093_addrs[i];
+-        if (open_i2c(sensor))
+-            continue;
+-        if (read_reg(sensor, GC2093_REG_CHIP_ID_H, &id_h))
+-            continue;
+-        if (read_reg(sensor, GC2093_REG_CHIP_ID_L, &id_l))
+-            continue;
+-
+-        id = ((uint32_t)id_h << 8) | id_l;
+-        if (chip_id)
+-            *chip_id = id;
+-        if (id == GC2093_CHIP_ID)
+-            return 0;
+-
+-        fprintf(stderr, "gc2093: chip id mismatch at i2c-%u addr 0x%02x: "
+-            "0x%04x (expect 0x%04x)\n",
+-            sensor->i2c_bus, sensor->slave_addr, id, GC2093_CHIP_ID);
+-    }
++    int addr;
+ 
+     gc2093_close_i2c(sensor);
+     sensor->slave_addr = 0;
+-    return -1;
++    sensor->i2c = gc2093_open_bus(sensor);
++    if (sensor->i2c < 0)
++        return -1;
++    addr = k230_gc2093_probe(sensor->i2c);
++    if (addr < 0) {
++        gc2093_close_i2c(sensor);
++        return -1;
++    }
++    sensor->slave_addr = addr;
++    if (chip_id)
++        *chip_id = GC2093_CHIP_ID;
++    return 0;
++}
++
++static int open_i2c(struct gc2093_ctx *sensor)
++{
++    if (sensor->i2c >= 0)
++        return 0;
++    if (!sensor->slave_addr)
++        return gc2093_read_chip_id(sensor, NULL);
++    sensor->i2c = gc2093_open_bus(sensor);
++    return sensor->i2c < 0 ? -1 : 0;
+ }
+ 
+ static int probe(const struct vvcam_sensor_hw *hw, uint32_t *chip_id)
+@@ -325,7 +281,7 @@
+         return -1;
+     }
+ 
+-    fprintf(stderr, "gc2093: probe ok, chip id 0x%04x, i2c addr 0x%02x, chip_clk %u\n",
++    fprintf(stderr, "gc2093: Rust probe ok, chip id 0x%04x, i2c addr 0x%02x, chip_clk %u\n",
+         id, sensor.slave_addr, local.use_chip_clk);
+     return 0;
+ }
+--- a/buildroot-overlay/package/vvcam/CMakeLists.txt
++++ b/buildroot-overlay/package/vvcam/CMakeLists.txt
+@@ -8,6 +8,21 @@
+ add_library(${PROJECT_NAME} SHARED ${SOURCES})
+ target_include_directories(${PROJECT_NAME} PUBLIC include)
+ target_link_libraries(${PROJECT_NAME} PUBLIC pthread)
++
++find_program(K230_RUSTC rustc)
++if(NOT K230_RUSTC)
++    message(FATAL_ERROR "rustc is required for the GC2093 sensor module")
++endif()
++set(GC2093_RUST_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/k230-gc2093.rs")
++set(GC2093_RUST_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/k230-gc2093.o")
++add_custom_command(OUTPUT "${GC2093_RUST_OBJECT}"
++    COMMAND "${K230_RUSTC}" --target=riscv64gc-unknown-linux-gnu
++        --crate-name k230_gc2093 --edition=2021 --crate-type=lib --emit=obj
++        -C opt-level=2 -C panic=abort -C relocation-model=pic
++        -o "${GC2093_RUST_OBJECT}" "${GC2093_RUST_SOURCE}"
++    DEPENDS "${GC2093_RUST_SOURCE}" VERBATIM)
++set_source_files_properties("${GC2093_RUST_OBJECT}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
++target_sources(${PROJECT_NAME} PRIVATE "${GC2093_RUST_OBJECT}")
+ 
+ add_subdirectory(v4l2-drm)
+ 
+--- a/buildroot-overlay/package/vvcam/mipi/k230_csi.c
++++ b/buildroot-overlay/package/vvcam/mipi/k230_csi.c
+@@ -30,652 +30,47 @@
+ 
+ static u8 *g_csi_addr = NULL;
+ 
++extern void k230_csi_rust_phy_write(void __iomem *base, u32 ctrl0, u32 ctrl1,
++                                    u16 address, u8 data);
++
++void k230_csi_test_writel(void __iomem *base, u32 offset, u32 value);
++void k230_csi_test_delay(void);
++
++void k230_csi_test_writel(void __iomem *base, u32 offset, u32 value)
++{
++    writel(value, base + offset);
++}
++
++void k230_csi_test_delay(void)
++{
++    udelay(1);
++}
++
+ static void k230_csi0_rxphy0_reg_write(u16 phy_addr, u8 code_data)
+ {
+-    u8 code_addr_msb, code_addr_lsb, phy_testdin;
+-    u8 phy_testclr, phy_testclk,phy_testen;
+-    u32 reg = 0;
+-
+-    code_addr_msb = (phy_addr >> 8) & 0xff;
+-    code_addr_lsb = phy_addr & 0xff;
+-
+-    //1. writing the 4-bit test code MSBs
+-    //a. set testclk & testen to low
+-
+-    phy_testclr = 0;
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    phy_testdin = 0;
+-    writel(0x0, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    writel(0x0, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //b.set tesen to high, set clk to high, any delay needed?
+-    phy_testen = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-
+-    //c. place 0x00 in testdin
+-    phy_testdin = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //d. set testclk to low, set testen to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //e. place the 8-bit word corresponding to the testcode MSBs in testdin
+-    phy_testdin = code_addr_msb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //f. set testclk to high
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //2. writing the 8-bit test code LSBs
+-    //a. set tesclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //b. set testen to high
+-    //c. set testclk to high
+-    //d. place the 8-bit word test data in testdin
+-    phy_testen = 1;
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testdin = code_addr_lsb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //e. set testclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //f. set testen to low
+-    //3. writing data
+-    //a. place the 8-bit data
+-    //b. set testclk to high
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    phy_testdin = code_data;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
++    k230_csi_rust_phy_write(g_csi_addr + 0x800, DWC_PHY_TEST_CTRL0,
++                            DWC_PHY_TEST_CTRL1, phy_addr, code_data);
+ }
+ 
+ 
+ static void k230_csi1_rxphy1_reg_write(u16 phy_addr, u8 code_data)
+ {
+-    u8 code_addr_msb, code_addr_lsb, phy_testdin;
+-    u8 phy_testclr, phy_testclk,phy_testen;
+-    u32 reg = 0;
+-
+-    code_addr_msb = (phy_addr >> 8) & 0xff;
+-    code_addr_lsb = phy_addr & 0xff;
+-
+-    //1. writing the 4-bit test code MSBs
+-    //a. set testclk & testen to low
+-
+-    phy_testclr = 0;
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    phy_testdin = 0;
+-    writel(0x0, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    writel(0x0, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //b.set tesen to high, set clk to high, any delay needed?
+-    phy_testen = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-
+-    //c. place 0x00 in testdin
+-    phy_testdin = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //d. set testclk to low, set testen to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //e. place the 8-bit word corresponding to the testcode MSBs in testdin
+-    phy_testdin = code_addr_msb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //f. set testclk to high
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //2. writing the 8-bit test code LSBs
+-    //a. set tesclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //b. set testen to high
+-    //c. set testclk to high
+-    //d. place the 8-bit word test data in testdin
+-    phy_testen = 1;
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testdin = code_addr_lsb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //e. set testclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //f. set testen to low
+-    //3. writing data
+-    //a. place the 8-bit data
+-    //b. set testclk to high
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    phy_testdin = code_data;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1000 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
++    k230_csi_rust_phy_write(g_csi_addr + 0x1000, DWC_PHY_TEST_CTRL0,
++                            DWC_PHY_TEST_CTRL1, phy_addr, code_data);
+ }
+ 
+ 
+ static void k230_csi2_rxphy2_reg_write(u16 phy_addr, u8 code_data)
+ {
+-
+-    u8 code_addr_msb, code_addr_lsb, phy_testdin;
+-    u8 phy_testclr, phy_testclk,phy_testen;
+-    u32 reg = 0;
+-
+-    code_addr_msb = (phy_addr >> 8) & 0xff;
+-    code_addr_lsb = phy_addr & 0xff;
+-
+-    //1. writing the 4-bit test code MSBs
+-    //a. set testclk & testen to low
+-
+-    phy_testclr = 0;
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    phy_testdin = 0;
+-    writel(0x0, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    writel(0x0, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //b.set tesen to high, set clk to high, any delay needed?
+-    phy_testen = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-
+-    //c. place 0x00 in testdin
+-    phy_testdin = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //d. set testclk to low, set testen to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //e. place the 8-bit word corresponding to the testcode MSBs in testdin
+-    phy_testdin = code_addr_msb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //f. set testclk to high
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //2. writing the 8-bit test code LSBs
+-    //a. set tesclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //b. set testen to high
+-    //c. set testclk to high
+-    //d. place the 8-bit word test data in testdin
+-    phy_testen = 1;
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testdin = code_addr_lsb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //e. set testclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //f. set testen to low
+-    //3. writing data
+-    //a. place the 8-bit data
+-    //b. set testclk to high
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    phy_testdin = code_data;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x1800 + DWC_PHY_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
++    k230_csi_rust_phy_write(g_csi_addr + 0x1800, DWC_PHY_TEST_CTRL0,
++                            DWC_PHY_TEST_CTRL1, phy_addr, code_data);
+ }
+ 
+ 
+ static void k230_csi0_rxphy1_reg_write(u16 phy_addr, u8 code_data)
+ {
+-    u8 code_addr_msb, code_addr_lsb, phy_testdin;
+-    u8 phy_testclr, phy_testclk,phy_testen;
+-    u32 reg = 0;
+-
+-    code_addr_msb = (phy_addr >> 8) & 0xff;
+-    code_addr_lsb = phy_addr & 0xff;
+-
+-    //1. writing the 4-bit test code MSBs
+-    //a. set testclk & testen to low
+-
+-    phy_testclr = 0;
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    phy_testdin = 0;
+-    writel(0x0, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    writel(0x0, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //b.set tesen to high, set clk to high, any delay needed?
+-    phy_testen = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-
+-    //c. place 0x00 in testdin
+-    phy_testdin = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //d. set testclk to low, set testen to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //e. place the 8-bit word corresponding to the testcode MSBs in testdin
+-    phy_testdin = code_addr_msb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    //f. set testclk to high
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //2. writing the 8-bit test code LSBs
+-    //a. set tesclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //b. set testen to high
+-    //c. set testclk to high
+-    //d. place the 8-bit word test data in testdin
+-    phy_testen = 1;
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    phy_testdin = code_addr_lsb;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    //e. set testclk to low
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    //f. set testen to low
+-    //3. writing data
+-    //a. place the 8-bit data
+-    //b. set testclk to high
+-    phy_testclk = 0;
+-    phy_testen = 0;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    phy_testdin = code_data;
+-    reg = 0;
+-    reg = (reg & ~(GENMASK(7, 0))) | (phy_testdin << 0);
+-    reg = (reg & ~(BIT_MASK(16))) | (phy_testen << 16);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL1);
+-    // reg_write(32'h9000_a854, {15'd0, phy_testen, 8'd0, phy_testdin});
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 1;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
+-    // #10ns;
+-    // udelay(1);
+-    udelay(1);
+-    phy_testclk = 0;
+-    reg = 0;
+-    reg = (reg & ~(BIT_MASK(0))) | (phy_testclr << 0);
+-    reg = (reg & ~(BIT_MASK(1))) | (phy_testclk << 1);
+-    writel(reg, g_csi_addr + 0x800 + DWC_PHY2_TEST_CTRL0);
+-    // reg_write(32'h9000_a850, {30'd0, phy_testclk, phy_testclr});
++    k230_csi_rust_phy_write(g_csi_addr + 0x800, DWC_PHY2_TEST_CTRL0,
++                            DWC_PHY2_TEST_CTRL1, phy_addr, code_data);
+ }
+ 
+ #if 0
+@@ -1746,6 +1141,7 @@
+             break;
+     }
+ 
++    pr_info_once("K230 CSI Rust PHY test-port programming active\n");
+     return 0;
+ }
+ 
+--- a/buildroot-overlay/package/vvcam/mipi/k230_vi.c
++++ b/buildroot-overlay/package/vvcam/mipi/k230_vi.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "k230_vi.h"
++#include <linux/spinlock.h>
+ #include <asm/mmio.h>
+ #include <asm/io.h>
+ #include <linux/delay.h>
+@@ -161,39 +162,24 @@
+     return 0;
+ }
+ 
++extern int k230_csi_rust_route(u32 old, u32 source, u32 port, u32 *result);
++static DEFINE_SPINLOCK(k230_vi_route_lock);
++
+ int kd_vi_bind_source(k_vicap_data_source source, enum vi_dvp_port port)
+ {
+-    u32 reg = 0;
+-
+-    if ((source > SOURCE_CSI2) || (port > VI_DVP_PORT2)) {
+-        printk("%s invalid param.\n", __func__);
+-        return -1;
+-    }
+-    printk("%s source(%d), port(%d)\n", __func__, source, port);
+-    switch (port)
+-    {
+-        case VI_DVP_PORT0:
+-            reg = readl(g_vi_addr + VI_IMG_DVP_SELECT_CTL);
+-            reg = (reg & ~(GENMASK(2, 0))) | (source << 0);
+-            writel(reg, g_vi_addr + VI_IMG_DVP_SELECT_CTL);
+-            break;
+-
+-        case VI_DVP_PORT1:
+-            reg = readl(g_vi_addr + VI_IMG_DVP_SELECT_CTL);
+-            reg = (reg & ~(GENMASK(5, 3))) | (source << 3);
+-            writel(reg, g_vi_addr + VI_IMG_DVP_SELECT_CTL);
+-            break;
+-
+-        case VI_DVP_PORT2:
+-            reg = readl(g_vi_addr + VI_IMG_DVP_SELECT_CTL);
+-            reg = (reg & ~(GENMASK(8, 6))) | (source << 6);
+-            writel(reg, g_vi_addr + VI_IMG_DVP_SELECT_CTL);
+-            break;
+-
+-        default:
+-            break;
+-    }
+-    return 0;
++    unsigned long flags;
++    u32 value;
++    int ret;
++
++    if (!g_vi_addr)
++        return -EINVAL;
++    spin_lock_irqsave(&k230_vi_route_lock, flags);
++    ret = k230_csi_rust_route(readl(g_vi_addr + VI_IMG_DVP_SELECT_CTL),
++                              source, port, &value);
++    if (!ret)
++        writel(value, g_vi_addr + VI_IMG_DVP_SELECT_CTL);
++    spin_unlock_irqrestore(&k230_vi_route_lock, flags);
++    return ret ? -EINVAL : 0;
+ }
+ 
+ int kd_vi_set_config(struct vi_attr *attr)
+--- a/buildroot-overlay/package/vvcam/Makefile
++++ b/buildroot-overlay/package/vvcam/Makefile
+@@ -10,7 +10,19 @@
+ ccflags-y	+= -DVVCAM_ISP_DEV_MAX=1
+ ccflags-y	+= -I$(src)/v4l2/common
+ 
+-vvcam_mipi-objs					:= mipi/vvcam_mipi_driver.o mipi/k230_csi.o mipi/k230_vi.o
++vvcam_mipi-objs					:= mipi/vvcam_mipi_driver.o mipi/k230_csi.o mipi/k230_vi.o mipi/k230-csi-rust.o
++
++targets += mipi/k230-csi-rust.o
++
++quiet_cmd_k230_csi_rust = RUSTC   $@
++      cmd_k230_csi_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_csi --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/mipi/k230-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/mipi/k230-csi-rust.o: $(src)/mipi/k230-csi-rust.rs $(src)/mipi/k230-rust.lds FORCE
++	$(call if_changed,k230_csi_rust)
+ 
+ obj-m		+= vvcam_mipi.o
+ 

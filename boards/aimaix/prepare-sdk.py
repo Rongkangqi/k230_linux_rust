@@ -153,10 +153,26 @@ rust_sources = (
     for name, source in rust_sources
 ))
 
-sensor_patch = Path(__file__).with_name("0062-vvcam-gc2093-aimaix.patch").resolve()
-if subprocess.run(["git", "apply", "--reverse", "--check", str(sensor_patch)],
-                  cwd=sdk, capture_output=True).returncode:
-    subprocess.run(["git", "apply", str(sensor_patch)], cwd=sdk, check=True)
+def patch_applied(patch):
+    return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
+                          cwd=sdk, capture_output=True).returncode == 0
+
+
+legacy_sensor_patch = Path(__file__).with_name("0062-vvcam-gc2093-aimaix.patch")
+rust_camera_patch = Path(__file__).with_name("0065-vvcam-rust-camera.patch")
+if not patch_applied(rust_camera_patch):
+    if not patch_applied(legacy_sensor_patch):
+        subprocess.run(["git", "apply", str(legacy_sensor_patch.resolve())], cwd=sdk, check=True)
+    subprocess.run(["git", "apply", str(rust_camera_patch.resolve())], cwd=sdk, check=True)
+
+camera = driver.parent / "k230-camera"
+vvcam = overlay / "package/vvcam"
+for src, dst in (
+    (camera / "gc2093.rs", vvcam / "src/k230-gc2093.rs"),
+    (camera / "csi.rs", vvcam / "mipi/k230-csi-rust.rs"),
+    (driver / "kernel.lds", vvcam / "mipi/k230-rust.lds"),
+):
+    shutil.copyfile(src, dst)
 
 config = (overlay / "configs/k230_canmv_dongshanpi_defconfig").read_text()
 config = config.replace('canaan/k230-canmv-dongshanpi "',
