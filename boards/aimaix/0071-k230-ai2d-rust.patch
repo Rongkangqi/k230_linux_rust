@@ -1,0 +1,257 @@
+--- a/drivers/misc/canaan/ai2d/k230_ai2d.c
++++ b/drivers/misc/canaan/ai2d/k230_ai2d.c
+@@ -38,7 +38,6 @@
+ #include <linux/clk.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/capability.h>
+-#include <linux/atomic.h>
+ #include <linux/soc/canaan/k230-dma-addr.h>
+ 
+ extern int ai_disable_power_and_clk(struct platform_device *pdev, int num_clks,
+@@ -68,7 +67,6 @@
+ struct ai2d_plat {
+ 	struct resource *res;
+ 	void __iomem *regs;
+-	char *ai2d_reg;
+ 	int major;
+ 	int minor;
+ 	int irq;
+@@ -81,25 +79,27 @@
+ };
+ 
+ static struct ai2d_plat *plat;
+-static atomic_t ai2d_int_flag = ATOMIC_INIT(0);
+ static int ai2d_fasync_flag;
+ DECLARE_WAIT_QUEUE_HEAD(ai2d_waitq);
+ struct fasync_struct *ai2d_fasync;
+ 
+ static DEFINE_MUTEX(ai2d_mutex);
+ 
+-static void ai2d_interrupt_clear(void)
+-{
+-	iowrite32(0x1, (plat->ai2d_reg + 0xa0));
+-	iowrite32(0x0, (plat->ai2d_reg + 0xa4));
+-	iowrite32(0x0, (plat->ai2d_reg + 0xa8));
+-	iowrite32(0x0, (plat->ai2d_reg + 0xac));
++extern void k230_ai2d_rust_irq(void __iomem *regs);
++extern int k230_ai2d_rust_take_irq(void);
++extern int k230_ai2d_rust_dma_in_ddr(u64 addr, u64 size, u64 ddr_end);
++
++void k230_ai2d_write32(void __iomem *regs, u32 offset, u32 value);
++void k230_ai2d_write32(void __iomem *regs, u32 offset, u32 value)
++{
++	iowrite32(value, regs + offset);
+ }
+ 
+ static irqreturn_t ai2d_irq(int irq, void *dev_id)
+ {
+-	ai2d_interrupt_clear();
+-	atomic_set(&ai2d_int_flag, 1);
++	struct ai2d_plat *device = dev_id;
++
++	k230_ai2d_rust_irq(device->regs);
+ 	wake_up_interruptible(&ai2d_waitq);
+ 
+ 	if (ai2d_fasync_flag)
+@@ -125,7 +125,7 @@
+ 	unsigned int ret = 0;
+ 
+ 	poll_wait(file, &ai2d_waitq, wait);
+-	if (atomic_cmpxchg(&ai2d_int_flag, 1, 0))
++	if (k230_ai2d_rust_take_irq())
+ 		ret |= POLLIN;
+ 
+ 	return ret;
+@@ -136,7 +136,7 @@
+ 	if (!capable(CAP_SYS_RAWIO))
+ 		return -EPERM;
+ 
+-	atomic_set(&ai2d_int_flag, 0);
++	k230_ai2d_rust_take_irq();
+ 	INIT_LIST_HEAD(&plat->dmabuf);
+ 	return 0;
+ }
+@@ -145,7 +145,7 @@
+ 
+ static int ai2d_release(struct inode *inode, struct file *filp)
+ {
+-	atomic_set(&ai2d_int_flag, 0);
++	k230_ai2d_rust_take_irq();
+ 	struct mapped_memory *mapped;
+ 	struct mapped_memory *_mapped;
+ 	// free all dmabuf
+@@ -199,31 +199,42 @@
+ 	if (mapped == NULL)
+ 		return -1;
+ 	memset(mapped, 0, sizeof(struct mapped_memory));
++	INIT_LIST_HEAD(&mapped->list);
+ 	mapped->dmabuf_desc.fd = fd;
+ 	mapped->dmabuf_desc.dmabuf = dma_buf_get(fd);
+-	if (IS_ERR(mapped->dmabuf_desc.dmabuf))
+-		return PTR_ERR(mapped->dmabuf_desc.dmabuf);
++	if (IS_ERR(mapped->dmabuf_desc.dmabuf)) {
++		int err = PTR_ERR(mapped->dmabuf_desc.dmabuf);
++
++		kfree(mapped);
++		return err;
++	}
+ 
+ 	mapped->dmabuf_desc.attachment =
+ 		dma_buf_attach(mapped->dmabuf_desc.dmabuf, plat->dev);
+ 	if (IS_ERR(mapped->dmabuf_desc.attachment)) {
++		int err = PTR_ERR(mapped->dmabuf_desc.attachment);
++
+ 		dma_buf_put(mapped->dmabuf_desc.dmabuf);
+-		return PTR_ERR(mapped->dmabuf_desc.attachment);
++		kfree(mapped);
++		return err;
+ 	}
+ 	mapped->dmabuf_desc.sgt = dma_buf_map_attachment(
+ 		mapped->dmabuf_desc.attachment, DMA_BIDIRECTIONAL);
+ 	if (IS_ERR(mapped->dmabuf_desc.sgt)) {
++		int err = PTR_ERR(mapped->dmabuf_desc.sgt);
++
+ 		dma_buf_detach(mapped->dmabuf_desc.dmabuf,
+ 					mapped->dmabuf_desc.attachment);
+ 		dma_buf_put(mapped->dmabuf_desc.dmabuf);
+-		return PTR_ERR(mapped->dmabuf_desc.sgt);
++		kfree(mapped);
++		return err;
+ 	}
+ 	for_each_sg(mapped->dmabuf_desc.sgt->sgl, sg,
+ 				mapped->dmabuf_desc.sgt->orig_nents, i) {
+ 		dma_addr_t dma_addr = sg_dma_address(sg);
+ 		size_t dma_len = sg_dma_len(sg);
+ 
+-		if (!k230_dma_addr_in_ddr(dma_addr, dma_len)) {
++		if (!k230_ai2d_rust_dma_in_ddr(dma_addr, dma_len, K230_DDR_PHYS_END)) {
+ 			dev_err(plat->dev,
+ 				"ai2d: DMA addr 0x%pad len 0x%zx out of valid range [0x%lx-0x%lx]\n",
+ 				&dma_addr, dma_len,
+@@ -287,6 +298,11 @@
+ 		goto error;
+ 	}
+ 
++	if (resource_size(res) < 0xb0) {
++		dev_err(&pdev->dev, "register resource is too small\n");
++		return -EINVAL;
++	}
++
+ 	plat = kzalloc(sizeof(struct ai2d_plat), GFP_KERNEL);
+ 	if (!plat) {
+ 		err = -ENOMEM;
+@@ -302,19 +318,22 @@
+ 		goto cleanup_kmem;
+ 	}
+ 
+-	err = request_irq(plat->irq, ai2d_irq, 0, "t0", NULL);
+-	if (err) {
+-		pr_err("Gnne request irq err %d\n", err);
+-		goto cleanup_kmem;
+-	}
+-
+ 	plat->regs = ioremap(res->start, resource_size(res));
+ 	if (!plat->regs) {
+ 		pr_err("could not remap register memory\n");
+ 		err = -ENOMEM;
+-		goto cleanup_irq;
+-	}
+-	plat->ai2d_reg = plat->regs;
++		goto cleanup_kmem;
++	}
++
++	err = ai_enable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
++	if (err)
++		goto cleanup_ioremap;
++
++	err = request_irq(plat->irq, ai2d_irq, 0, "k230-ai2d", plat);
++	if (err) {
++		dev_err(&pdev->dev, "could not request IRQ: %d\n", err);
++		goto cleanup_power;
++	}
+ 
+ 	plat->major = 0;
+ 	plat->minor = 0;
+@@ -323,18 +342,19 @@
+ 	if (err) {
+ 		pr_err("k230-ai2d: can't get major %d\n",
+ 			plat->major);
+-		goto cleanup_ioremap;
++		goto cleanup_irq;
+ 	}
+ 	plat->major = MAJOR(dev);
+ 
+ 	plat->class = class_create("k230_ai2d_class");
+ 	if (IS_ERR(plat->class)) {
+ 		err = PTR_ERR(plat->class);
+-		goto cleanup_ioremap;
++		goto cleanup_chrdev;
+ 	}
+ 
+ 	devno = MKDEV(plat->major, plat->minor);
+ 
++	plat->dev = &pdev->dev;
+ 	cdev_init(&plat->cdev, &ai2d_fops);
+ 	plat->cdev.owner = THIS_MODULE;
+ 	err = cdev_add(&plat->cdev, devno, 1);
+@@ -350,22 +370,21 @@
+ 		err = PTR_ERR(plat->device);
+ 		goto cleanup_cdev;
+ 	}
+-	plat->dev = &pdev->dev;
+-
+-	err = ai_enable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
+-	if (err < 0)
+-		goto cleanup_cdev;
+-
++	dev_info(&pdev->dev, "K230 Rust AI2D completion active\n");
+ 	return 0;
+ 
+ cleanup_cdev:
+ 	cdev_del(&plat->cdev);
+ cleanup_class:
+ 	class_destroy(plat->class);
++cleanup_chrdev:
++	unregister_chrdev_region(dev, 1);
++cleanup_irq:
++	free_irq(plat->irq, plat);
++cleanup_power:
++	ai_disable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
+ cleanup_ioremap:
+ 	iounmap(plat->regs);
+-cleanup_irq:
+-	free_irq(plat->irq, NULL);
+ cleanup_kmem:
+ 	kfree(plat);
+ error:
+@@ -379,9 +398,10 @@
+ 	device_destroy(plat->class, dev);
+ 	cdev_del(&plat->cdev);
+ 	class_destroy(plat->class);
++	unregister_chrdev_region(dev, 1);
++	free_irq(plat->irq, plat);
++	ai_disable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
+ 	iounmap(plat->regs);
+-	free_irq(plat->irq, NULL);
+-	ai_disable_power_and_clk(pdev,ARRAY_SIZE(plat->clks),plat->clks);
+ 	kfree(plat);
+ 
+ 	return 0;
+--- a/drivers/misc/canaan/ai2d/Makefile
++++ b/drivers/misc/canaan/ai2d/Makefile
+@@ -1,2 +1,13 @@
++obj-$(CONFIG_K230_AI2D_DRIVER) += k230-ai2d.o
++k230-ai2d-y := k230_ai2d.o k230-ai2d-rust.o
++targets += k230-ai2d-rust.o
+ 
+-obj-$(CONFIG_K230_AI2D_DRIVER)      = k230_ai2d.o
+\ No newline at end of file
++quiet_cmd_k230_ai2d_rust = RUSTC   $@
++      cmd_k230_ai2d_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_ai2d_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-ai2d-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-ai2d-rust.o: $(src)/k230-ai2d-rust.rs $(src)/../k230-ai-irq.rs $(src)/k230-ai2d-rust.lds FORCE
++	$(call if_changed,k230_ai2d_rust)

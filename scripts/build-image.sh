@@ -76,6 +76,10 @@ if ! grep -aFq 'canaan,k230-aml020t' "$images/k230-canmv-dongshanpi-lpddr4.dtb" 
     echo "The built image lacks the Rust camera or display components. Rebuild the kernel and VVCAM from the prepared patches." >&2
     exit 2
 fi
+if ! grep -Eq '[[:space:]]k230_ai2d_rust_irq$' "$sdk/output/$conf/build"/linux-*/System.map; then
+    echo "The built kernel lacks the Rust AI2D completion path. Rebuild it from the prepared patches." >&2
+    exit 2
+fi
 cd "$images"
 sha256sum sysimage-sdcard.img sysimage-sdcard.img.gz > SHA256SUMS
 printf 'Images: %s\n' "$images"

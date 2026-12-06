@@ -175,6 +175,19 @@ vo = driver.parent / "k230-vo" / "scanout.rs"
     new_kernel_file("drivers/gpu/drm/canaan/k230-vo-rust.rs", vo.read_text(encoding="utf-8"))
 )
 
+shutil.copyfile(Path(__file__).with_name("0071-k230-ai2d-rust.patch"),
+                kernel_patches / "0071-k230-ai2d-rust.patch")
+inference = driver.parent / "k230-inference"
+ai2d_sources = (
+    ("k230-ai-irq.rs", inference / "completion.rs"),
+    ("ai2d/k230-ai2d-rust.rs", inference / "ai2d.rs"),
+    ("ai2d/k230-ai2d-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0072-k230-ai2d-rust-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/misc/canaan/{name}", source.read_text(encoding="utf-8"))
+    for name, source in ai2d_sources
+))
+
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=sdk, capture_output=True).returncode == 0
