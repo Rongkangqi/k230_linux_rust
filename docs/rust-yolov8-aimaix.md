@@ -89,6 +89,8 @@ output/k230_canmv_dongshanpi_lpddr4_defconfig/images/sysimage-sdcard.img.gz
 
 文件名沿用 SDK 的 `sdcard` 命名，嘉楠将其用于 SD/eMMC。烧录前对 Windows 侧的实际输入文件计算 SHA-256。 [官方构建目录与镜像说明](https://www.kendryte.com/k230_linux/en/main/app_develop_guide/other/sdk_description.html)
 
+发布前在已有的固定版本 WSL SDK 中用 `build-image.sh` 重建，核对了两种镜像文件的 SHA-256 和 rootfs 中的 `/usr/bin/k230-yolov8`。上面的真机记录来自此前烧录验证的构建。
+
 ## 4. 用 LYNX MCP 写入并验证
 
 本机服务为 `http://127.0.0.1:8766/mcp`。认证通过请求的 Authorization bearer header 传递。凭据由操作者提供。

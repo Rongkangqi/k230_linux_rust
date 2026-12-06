@@ -17,7 +17,7 @@ flowchart TD
 
 1. 电源、复位和启动选择满足硬件设计后，启动 hart 从 SoC 固定复位入口开始执行 BootROM。BootROM 读启动模式并进入指定介质路径。需要下载镜像时，可进入官方 USB 下载流程。引脚选择、电源顺序和介质选项见 [K230 硬件设计指南](https://www.kendryte.com/k230/en/main/00_hardware/K230_Hardware_Design_Guide.html)。
 2. 初始阶段先用片上 SRAM。此配置的 SPL 链接地址为 `0x80300000`，位于 SRAM 范围 `0x80200000–0x803fffff`。镜像在介质偏移 `0x00100000` 和 `0x00180000` 放置两份 SPL。介质偏移用来找数据，链接地址用来取指。 [K230 数据手册](https://www.kendryte.com/k230/en/main/00_hardware/K230_datasheet.html)
-3. SPL 量身适配核心板的 LPDDR4。U-Boot 配置选 `CONFIG_CANMV_DONGSHANPI_LPDDR4_2667=y`，串口上可看到 `lpddr4 2660` 与 `DRAM: 1 GiB`。SPL 的早期板级代码初始化 DRAM，随后可在 DRAM 中清理对应 BSS、装载完整 U-Boot 并转交执行。DDR 时序、训练、驱动强度和电源依赖板上颗粒及布线。 [U-Boot 2022.10 SPL](https://docs.u-boot.org/en/v2022.10/develop/spl.html)
+3. SPL 按核心板配置 LPDDR4。U-Boot 配置选 `CONFIG_CANMV_DONGSHANPI_LPDDR4_2667=y`，串口上可看到 `lpddr4 2660` 与 `DRAM: 1 GiB`。SDK 展开的 `uboot-2022.10/board/canaan/common/k230_spl.c` 中，`spl_board_init_f()` 执行 DRAM 初始化。之后 SPL 可在 DRAM 中清理对应 BSS、装载完整 U-Boot 并转交执行。DDR 时序、训练、驱动强度和电源依赖板上颗粒及布线。 [U-Boot 2022.10 SPL](https://docs.u-boot.org/en/v2022.10/develop/spl.html)
 
 ## 2. U-Boot 怎样找到 Linux
 
@@ -37,7 +37,7 @@ U-Boot 已能运行命令解释器，访问 eMMC 和 ext4，并传递设备树�
 | `/Image` | `0x00200000` | RISC-V Linux 内核 |
 | `/k.dtb` | `0x02200000` | 这块板的扁平设备树 |
 
-这里 `0x00200000` 恰好同时用于介质上的 U-Boot 偏移和内核的 DRAM 装载地址。`bootm 0x03000000 - 0x02200000` 中的 `-` 表示此入口没有 initrd 参数。U-Boot 启动过程可重定位 DTB，交给下一阶段的指针应以 OpenSBI 日志或实际入口寄存器为准。实测板从 U-Boot 的 eMMC/SDIO 路径启动，Linux 根分区是 `/dev/mmcblk0p2`。 [U-Boot bootm](https://docs.u-boot.org/en/v2022.10/usage/cmd/bootm.html)
+这里 `0x00200000` 恰好同时用于介质上的 U-Boot 偏移和内核的 DRAM 装载地址。`bootm 0x03000000 - 0x02200000` 中的 `-` 表示此入口没有 initrd 参数。U-Boot 启动过程可重定位 DTB，交给下一阶段的指针应以 OpenSBI 日志或实际入口寄存器为准。实测板从 U-Boot 的 eMMC/SDIO 路径启动，Linux 根分区是 `/dev/mmcblk0p2`。 [U-Boot bootm](https://docs.u-boot.org/en/stable/usage/cmd/bootm.html)
 
 ## 3. OpenSBI 怎样把 CPU 交给 Linux
 
