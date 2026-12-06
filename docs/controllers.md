@@ -19,7 +19,8 @@
 | SYSCTL、PLL、时钟门与分频 | `drivers/clk/clk-k230.c` 等注册 clock provider；消费驱动按 `clocks` 和 `clock-names` 申请各时钟。开门后仍须核对父时钟与实际频率。启用并挂载 debugfs 后可看 `/sys/kernel/debug/clk/clk_summary`。 |
 | 复位、PMU 和电源域 | `drivers/reset/reset-k230.c`、`drivers/soc/canaan/k230-power-domains.c`；按 IP 要求安排 regulator、电源域、时钟与 reset 的顺序。接入时对照 `resets`、`power-domains` 和运行时电源管理状态。 |
 | PLIC 和本地定时中断 | 外设中断由 `interrupt-parent` 和 `interrupts` 描述，PLIC 管理外部中断源和 claim/complete，驱动仍需清除外设中断条件。板上 DT 的本地定时节点标为 CLINT；Linux 看到的 S-mode 时间服务由平台与 SBI 决定。比较 `/proc/interrupts` 计数与实际活动。 |
-| GDMA 与 PDMA | GDMA 实现通用搬运（`drivers/soc/canaan/k230-gdma.c`），PDMA 负责外设请求和通道（`drivers/dma/k230_peridma.c`）。使用内核 DMA mapping API、设备地址、方向和一致性约定；用 `dmas`、`dma-names` 对照请求线。视频跨设备共享还要核对 DMA-BUF、格式、stride 和同步。 |
+| MMZ 与 GDMA | `/dev/mmz` 的缓冲区拥有权和缓存同步由 Rust 管理。GDMA 由 Rust 生成描述符、提交请求、应答 PLIC 140 对应的外设中断。验证使用 AR24 和 NV12 旋转。见 [MMZ/GDMA 复现记录](rust-mmz-gdma.md)。 |
+| PDMA 与 SDMA | PDMA 处理外设请求和通道（`drivers/dma/k230_peridma.c`）。用 `dmas`、`dma-names` 对照请求线。DMA API 用设备地址、方向和同步约定接入各引擎。 |
 
 ## 低速外设
 
