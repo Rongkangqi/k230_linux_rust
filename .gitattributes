@@ -1,1 +1,2 @@
 * text=auto eol=lf
+boards/aimaix/0077-mmz-lib-sync.patch -text

@@ -1,0 +1,405 @@
+--- a/drivers/misc/canaan/mmz/mmz.c
++++ b/drivers/misc/canaan/mmz/mmz.c
+@@ -10,6 +10,8 @@
+ #include <linux/fs.h>
+ #include <linux/miscdevice.h>
+ #include <linux/dma-mapping.h>
++#include <linux/dma-direct.h>
++#include <asm/cacheflush.h>
+ 
+ #include <linux/mm.h>
+ #include <linux/miscdevice.h>
+@@ -34,96 +36,12 @@
+ #include <linux/security.h>
+ #include <linux/soc/canaan/k230-dma-addr.h>
+ 
+-/*
+- * K230 physical memory layout:
+- *   0x00000000 - 0x3FFFFFFF : DDR (1GB)
+- *   0x80400000+             : Device registers (GNNE, AI2D, etc.)
+- *
+- * mmz mmap should only allow mapping within the DDR region.
+- * Mapping device registers or other MMIO regions from userspace
+- * is a security risk (allows direct hardware manipulation).
+- */
+-
+-
+-/* Track per-fd allocations to prevent cross-process free */
+-struct mmz_alloc_entry {
+-	struct list_head list;
+-	unsigned long phys;
+-	unsigned long length;
+-};
+-
++/* Rust owns the allocation list. Every call is serialized by mmz_mutex. */
++struct mmz_alloc;
+ struct mmz_fd_ctx {
+-	struct list_head allocs;
+-};
+-
+-static struct device *mmz_dev;
+-static DEFINE_MUTEX(mmz_mutex);
+-
+-static bool mmz_is_owned_alloc(struct mmz_fd_ctx *ctx,
+-			       phys_addr_t offset, size_t size)
+-{
+-	struct mmz_alloc_entry *entry;
+-
+-	list_for_each_entry(entry, &ctx->allocs, list) {
+-		if (offset >= entry->phys &&
+-		    offset + size <= entry->phys + entry->length)
+-			return true;
+-	}
+-	//pr_warn("mmz: mmap phys=0x%lx size=0x%lx not in owned allocs, checking KPU range\n",
+-	//	offset, size);
+-
+-	/* Allow entire KPU range (0x80000000–0x807FFFFF).
+-	 * This includes both KPU shared memory (0x80000000–0x803FFFFF) and
+-	 * AI device registers (0x80400000–0x807FFFFF). The latter is intentionally
+-	 * allowed for legacy userspace compatibility. */
+-	if (offset >= K230_DDR_PHYS_END &&
+-	    offset + size <= K230_KPU_PHYS_END)
+-		return true;
+-
+-	return false;
+-}
+-
+-static int mmz_open(struct inode *inode, struct file *filp)
+-{
+-	struct mmz_fd_ctx *ctx;
+-
+-	if (!capable(CAP_SYS_RAWIO))
+-		return -EPERM;
+-
+-	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+-	if (!ctx)
+-		return -ENOMEM;
+-	INIT_LIST_HEAD(&ctx->allocs);
+-	filp->private_data = ctx;
+-
+-	return 0;
+-}
+-
+-static int mmz_release(struct inode *inode, struct file *filp)
+-{
+-	struct mmz_fd_ctx *ctx = filp->private_data;
+-	struct mmz_alloc_entry *entry, *tmp;
+-
+-	if (!ctx)
+-		return 0;
+-
+-	mutex_lock(&mmz_mutex);
+-	list_for_each_entry_safe(entry, tmp, &ctx->allocs, list) {
+-		dma_free_coherent(mmz_dev, entry->length,
+-				  phys_to_virt(entry->phys),
+-				  (dma_addr_t)entry->phys);
+-		list_del(&entry->list);
+-		kfree(entry);
+-	}
+-	mutex_unlock(&mmz_mutex);
+-	kfree(ctx);
+-	filp->private_data = NULL;
+-
+-	return 0;
+-}
+-
+-#define MMZ_ALLOC_MEM _IOWR('g', 1, unsigned long)
+-#define MMZ_FREE_MEM _IOWR('g', 2, unsigned long)
++	struct mmz_alloc *head;
++};
++
+ struct mmz_info {
+ 	void *user_virt_addr;
+ 	void *kernel_virt_addr;
+@@ -131,76 +49,128 @@
+ 	unsigned long length;
+ };
+ 
+-static long mmz_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+-{
+-	struct mmz_info t_mem_info;
++struct mmz_cache_info {
++	unsigned long dma;
++	unsigned long length;
++};
++
++static struct device *mmz_dev;
++static DEFINE_MUTEX(mmz_mutex);
++
++extern int k230_mmz_rust_alloc(struct mmz_alloc **head, struct mmz_info *info,
++			      unsigned long page_size);
++extern int k230_mmz_rust_free(struct mmz_alloc **head, unsigned long dma,
++			     unsigned long size);
++extern void k230_mmz_rust_free_all(struct mmz_alloc **head);
++extern struct mmz_alloc *k230_mmz_rust_find_mapping(struct mmz_alloc *head,
++						  unsigned long dma, size_t size);
++extern void k230_mmz_rust_pin(struct mmz_alloc *entry);
++extern void k230_mmz_rust_unpin(struct mmz_alloc *entry);
++extern int k230_mmz_rust_sync(struct mmz_alloc *head, unsigned long dma,
++			     unsigned long size);
++
++void *k230_mmz_metadata_alloc(size_t size);
++void k230_mmz_metadata_free(void *entry);
++void *k230_mmz_dma_alloc(size_t size, dma_addr_t *dma);
++void k230_mmz_dma_free(size_t size, void *cpu, dma_addr_t dma);
++void k230_mmz_cache_flush(dma_addr_t dma, size_t length);
++
++void *k230_mmz_metadata_alloc(size_t size)
++{
++	return kmalloc(size, GFP_KERNEL);
++}
++
++void k230_mmz_metadata_free(void *entry)
++{
++	kfree(entry);
++}
++
++void *k230_mmz_dma_alloc(size_t size, dma_addr_t *dma)
++{
++	return dma_alloc_coherent(mmz_dev, size, dma, GFP_KERNEL | GFP_DMA);
++}
++
++void k230_mmz_dma_free(size_t size, void *cpu, dma_addr_t dma)
++{
++	dma_free_coherent(mmz_dev, size, cpu, dma);
++}
++
++void k230_mmz_cache_flush(dma_addr_t dma, size_t length)
++{
++	void *va = phys_to_virt(dma_to_phys(mmz_dev, dma));
++
++	/* The SDK maps the owned buffer cacheable in userspace. Use its
++	 * backing DDR and the arch CMO alternative to clean and invalidate.
++	 */
++	mb();
++	ALT_CMO_OP(flush, va, length, riscv_cbom_block_size);
++	mb();
++}
++
++static int mmz_open(struct inode *inode, struct file *filp)
++{
++	struct mmz_fd_ctx *ctx;
+ 
+ 	if (!capable(CAP_SYS_RAWIO))
+ 		return -EPERM;
+ 
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	filp->private_data = ctx;
++
++	return 0;
++}
++
++static int mmz_release(struct inode *inode, struct file *filp)
++{
++	struct mmz_fd_ctx *ctx = filp->private_data;
++
++	mutex_lock(&mmz_mutex);
++	k230_mmz_rust_free_all(&ctx->head);
++	mutex_unlock(&mmz_mutex);
++	kfree(ctx);
++	return 0;
++}
++
++#define MMZ_ALLOC_MEM _IOWR('g', 1, unsigned long)
++#define MMZ_FREE_MEM _IOWR('g', 2, unsigned long)
++#define MMZ_SYNC_CACHE _IOW('g', 3, struct mmz_cache_info)
++
++static long mmz_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct mmz_fd_ctx *ctx = filp->private_data;
++	void __user *user = (void __user *)arg;
++	struct mmz_info info;
++	struct mmz_cache_info sync;
++	int ret;
++
++	if (!capable(CAP_SYS_RAWIO))
++		return -EPERM;
++
+ 	switch (cmd) {
+ 	case MMZ_ALLOC_MEM:
+-		if (copy_from_user(&t_mem_info, (void *)arg,
+-				   sizeof(struct mmz_info)))
++		if (copy_from_user(&info, user, sizeof(info)))
+ 			return -EFAULT;
+-		t_mem_info.kernel_virt_addr = dma_alloc_coherent(
+-			mmz_dev, t_mem_info.length,
+-			(dma_addr_t *)(&(t_mem_info.mmz_phys)),
+-			GFP_KERNEL | GFP_DMA);
+-		if (!t_mem_info.kernel_virt_addr)
+-			return -ENOMEM;
+-		{
+-			struct mmz_fd_ctx *ctx = filp->private_data;
+-			struct mmz_alloc_entry *entry;
+-
+-			entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+-			if (!entry) {
+-				dma_free_coherent(mmz_dev, t_mem_info.length,
+-						  t_mem_info.kernel_virt_addr,
+-						  (dma_addr_t)t_mem_info.mmz_phys);
+-				return -ENOMEM;
+-			}
+-			entry->phys = t_mem_info.mmz_phys;
+-			entry->length = t_mem_info.length;
+-			list_add(&entry->list, &ctx->allocs);
++		ret = k230_mmz_rust_alloc(&ctx->head, &info, PAGE_SIZE);
++		if (ret)
++			return ret;
++		if (copy_to_user(user, &info, sizeof(info))) {
++			k230_mmz_rust_free(&ctx->head, info.mmz_phys, info.length);
++			return -EFAULT;
+ 		}
+-		if (copy_to_user((void *)arg, &t_mem_info, sizeof(struct mmz_info)))
++		return 0;
++	case MMZ_FREE_MEM:
++		if (copy_from_user(&info, user, sizeof(info)))
+ 			return -EFAULT;
+-		break;
+-	case MMZ_FREE_MEM:
+-		if (copy_from_user(&t_mem_info, (void *)arg,
+-				   sizeof(struct mmz_info)))
++		return k230_mmz_rust_free(&ctx->head, info.mmz_phys, info.length);
++	case MMZ_SYNC_CACHE:
++		if (copy_from_user(&sync, user, sizeof(sync)))
+ 			return -EFAULT;
+-		{
+-			struct mmz_fd_ctx *ctx = filp->private_data;
+-			struct mmz_alloc_entry *entry, *tmp;
+-			bool found = false;
+-
+-			list_for_each_entry_safe(entry, tmp, &ctx->allocs, list) {
+-				if (entry->phys == t_mem_info.mmz_phys &&
+-				    entry->length == t_mem_info.length) {
+-					found = true;
+-					list_del(&entry->list);
+-					kfree(entry);
+-					break;
+-				}
+-			}
+-			if (!found) {
+-				pr_err("%s: free untracked allocation phys=0x%lx len=0x%lx\n",
+-				       __func__, t_mem_info.mmz_phys,
+-				       t_mem_info.length);
+-				return -EINVAL;
+-			}
+-		}
+-		dma_free_coherent(mmz_dev, t_mem_info.length,
+-				  t_mem_info.kernel_virt_addr,
+-				  t_mem_info.mmz_phys);
+-		break;
++		return k230_mmz_rust_sync(ctx->head, sync.dma, sync.length);
+ 	default:
+-		pr_err("%s: Unknown ioctl: 0x%.8X\n", __func__, cmd);
+ 		return -EINVAL;
+ 	}
+-	return 0;
+ }
+ 
+ static long mmz_unlocked_ioctl(struct file *file, unsigned int cmd,
+@@ -332,7 +302,27 @@
+ 	return vma_prot;
+ }
+ 
++static void mmz_vma_open(struct vm_area_struct *vma)
++{
++	if (!vma->vm_private_data)
++		return;
++	mutex_lock(&mmz_mutex);
++	k230_mmz_rust_pin(vma->vm_private_data);
++	mutex_unlock(&mmz_mutex);
++}
++
++static void mmz_vma_close(struct vm_area_struct *vma)
++{
++	if (!vma->vm_private_data)
++		return;
++	mutex_lock(&mmz_mutex);
++	k230_mmz_rust_unpin(vma->vm_private_data);
++	mutex_unlock(&mmz_mutex);
++}
++
+ static const struct vm_operations_struct mmap_mem_ops = {
++	.open = mmz_vma_open,
++	.close = mmz_vma_close,
+ #ifdef CONFIG_HAVE_IOREMAP_PROT
+ 	.access = generic_access_phys
+ #endif
+@@ -342,23 +332,21 @@
+ {
+ 	size_t size = vma->vm_end - vma->vm_start;
+ 	phys_addr_t offset = (phys_addr_t)vma->vm_pgoff << PAGE_SHIFT;
++	struct mmz_fd_ctx *ctx = file->private_data;
++	struct mmz_alloc *entry;
+ 
+ 	if (!capable(CAP_SYS_RAWIO))
+ 		return -EPERM;
+ 
+-	if (!mmz_is_owned_alloc(file->private_data, offset, size)) {
+-		pr_err("%s: mmap untracked region phys=0x%pa size=0x%zx\n",
+-		       __func__, &offset, size);
++	/* Keep the SDK's privileged KPU register/shared-memory mappings. */
++	if (offset >> PAGE_SHIFT != vma->vm_pgoff || !size ||
++	    size > (phys_addr_t)-1 - offset)
++		return -EINVAL;
++
++	entry = k230_mmz_rust_find_mapping(ctx->head, offset, size);
++	if (!entry && !(offset >= K230_DDR_PHYS_END &&
++			offset + size <= K230_KPU_PHYS_END))
+ 		return -EPERM;
+-	}
+-
+-	/* Does it even fit in phys_addr_t? */
+-	if (offset >> PAGE_SHIFT != vma->vm_pgoff)
+-		return -EINVAL;
+-
+-	/* It's illegal to wrap around the end of the physical address space. */
+-	if (offset + (phys_addr_t)size - 1 < offset)
+-		return -EINVAL;
+ 
+ 	if (!valid_mmap_phys_addr_range(vma->vm_pgoff, size))
+ 		return -EINVAL;
+@@ -380,13 +368,15 @@
+ 			file, vma->vm_pgoff, size, vma->vm_page_prot);
+ 	}
+ 
+-	vma->vm_ops = &mmap_mem_ops;
+-
+ 	/* Remap-pfn-range will mark the range VM_IO */
+ 	if (remap_pfn_range(vma, vma->vm_start, vma->vm_pgoff, size,
+ 			    vma->vm_page_prot)) {
+ 		return -EAGAIN;
+ 	}
++	vma->vm_private_data = entry;
++	vma->vm_ops = &mmap_mem_ops;
++	if (entry)
++		k230_mmz_rust_pin(entry);
+ 	return 0;
+ }
+ 
+@@ -425,7 +415,7 @@
+ 	}
+ 	mmz_dev = mmz_misc.this_device;
+ 	mmz_dev->coherent_dma_mask = ~0;
+-	_dev_info(mmz_dev, "registered.\n");
++	_dev_info(mmz_dev, "K230 Rust MMZ allocation and cache sync active\n");
+ 
+ 	return ret;
+ }
+--- a/drivers/misc/canaan/mmz/Makefile
++++ b/drivers/misc/canaan/mmz/Makefile
+@@ -1,2 +1,13 @@
++obj-$(CONFIG_K230_MMZ) += k230-mmz.o
++k230-mmz-y := mmz.o k230-mmz-rust.o
++targets += k230-mmz-rust.o
+ 
+-obj-$(CONFIG_K230_MMZ)      = mmz.o
++quiet_cmd_k230_mmz_rust = RUSTC   $@
++      cmd_k230_mmz_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_mmz_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-mmz-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-mmz-rust.o: $(src)/k230-mmz-rust.rs $(src)/k230-mmz-rust.lds FORCE
++	$(call if_changed,k230_mmz_rust)

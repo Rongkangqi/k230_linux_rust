@@ -1,0 +1,58 @@
+--- a/buildroot-overlay/package/libmmz/mmz.c
++++ b/buildroot-overlay/package/libmmz/mmz.c
+@@ -1,5 +1,6 @@
+ #include <stdio.h>
+ #include <stdint.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <sys/mman.h>
+@@ -14,6 +15,13 @@
+ #define MMZ_ALLOC_MEM                         _IOWR('g', 1, unsigned long)
+ #define MMZ_FREE_MEM                          _IOWR('g', 2, unsigned long)
+ 
++struct mmz_cache_info {
++    unsigned long dma;
++    unsigned long length;
++};
++
++#define MMZ_SYNC_CACHE _IOW('g', 3, struct mmz_cache_info)
++
+ #define MMZ_DEV         "/dev/mmz"
+ 
+ typedef struct {
+@@ -238,6 +246,34 @@
+ 
+ int kd_mpi_sys_mmz_flush_cache(unsigned long phy_addr, void *virt_addr, unsigned int size)
+ {
++    const uintptr_t address = (uintptr_t)virt_addr;
++    mmz_node *node;
++
++    if (!size)
++        return 0;
++    pthread_mutex_lock(&mmz_mutex);
++    for (node = plist; node; node = node->next) {
++        const uintptr_t base = (uintptr_t)node->data.user_virt_addr;
++        const size_t length = node->data.length;
++
++        if (address >= base && address - base < length &&
++            size <= length - (address - base)) {
++            struct mmz_cache_info sync = {
++                node->data.mmz_phys + (address - base), size,
++            };
++            int ret = ioctl(fd_mmz, MMZ_SYNC_CACHE, &sync);
++            int error = errno;
++
++            pthread_mutex_unlock(&mmz_mutex);
++            /* The original driver returns EINVAL for unknown ioctls. */
++            if (ret == 0 || (error != ENOTTY && error != EINVAL))
++                return ret;
++            thead_csi_dcache_clean_invalid_range(virt_addr, size);
++            return 0;
++        }
++    }
++    pthread_mutex_unlock(&mmz_mutex);
++    /* The ABI also accepts non-MMZ userspace mappings. */
+     thead_csi_dcache_clean_invalid_range(virt_addr, size);
+     return 0;
+ }

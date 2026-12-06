@@ -198,9 +198,27 @@ gnne_sources = (
     for name, source in gnne_sources
 ))
 
+shutil.copyfile(Path(__file__).with_name("0075-k230-mmz-rust.patch"),
+                kernel_patches / "0075-k230-mmz-rust.patch")
+memory = driver.parent / "k230-memory"
+mmz_sources = (
+    ("k230-mmz-rust.rs", memory / "mmz.rs"),
+    ("k230-mmz-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0076-k230-mmz-rust-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/misc/canaan/mmz/{name}", source.read_text(encoding="utf-8"))
+    for name, source in mmz_sources
+))
+
+
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=sdk, capture_output=True).returncode == 0
+
+
+mmz_library_patch = Path(__file__).with_name("0077-mmz-lib-sync.patch")
+if not patch_applied(mmz_library_patch):
+    subprocess.run(["git", "apply", str(mmz_library_patch.resolve())], cwd=sdk, check=True)
 
 
 legacy_sensor_patch = Path(__file__).with_name("0062-vvcam-gc2093-aimaix.patch")
