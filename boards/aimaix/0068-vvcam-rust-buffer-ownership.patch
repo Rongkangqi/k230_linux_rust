@@ -1,0 +1,816 @@
+--- a/buildroot-overlay/package/vvcam/v4l2/isp/vvcam_isp_driver.h
++++ b/buildroot-overlay/package/vvcam/v4l2/isp/vvcam_isp_driver.h
+@@ -63,6 +63,7 @@
+ #include <media/v4l2-ctrls.h>
+ #include <media/videobuf2-dma-contig.h>
+ #include "vvcam_v4l2_common.h"
++#include "k230-vvcam-ownership.h"
+ 
+ #define VVCAM_ISP_NAME "vvcam-isp-subdev"
+ 
+@@ -95,8 +96,8 @@
+     struct v4l2_fract frmival_max;
+ 	uint32_t num_formats;
+ 	struct vvcam_isp_mbus_fmt *mbus_fmt;
+-	struct list_head queue;
+-	spinlock_t qlock;
++	struct k230_capture_queue queue;
++	struct mutex queue_lock;
+ 	uint32_t stream;
+ };
+ 
+--- a/buildroot-overlay/package/vvcam/v4l2/isp/vvcam_isp_driver.c
++++ b/buildroot-overlay/package/vvcam/v4l2/isp/vvcam_isp_driver.c
+@@ -197,103 +197,115 @@
+     return vvcam_isp_requebus_event(isp_dev, pad_requbufs->pad, pad_requbufs->num_buffers);
+ }
+ 
++static_assert(K230_CAPTURE_SLOTS == VB2_MAX_FRAME);
++
+ static int vvcam_isp_pad_buf_queue(struct v4l2_subdev *sd, void *arg)
+ {
+-    struct vvcam_pad_buf *pad_buf = (struct vvcam_pad_buf *)arg;
+-    struct vvcam_isp_dev *isp_dev = v4l2_get_subdevdata(sd);
++    struct vvcam_pad_buf *pad_buf = arg;
++    struct vvcam_isp_dev *isp_dev = v4l2_get_subdevdata(sd);
++    struct vvcam_isp_pad_data *pad;
+     int ret;
+-    unsigned long flags;
+-    struct vvcam_isp_pad_data *cur_pad;
+-
+-    cur_pad = &isp_dev->pad_data[pad_buf->pad];
+-
+-    spin_lock_irqsave(&cur_pad->qlock, flags);
+-
+-    list_add_tail(&pad_buf->buf->list, &cur_pad->queue);
+-
+-	spin_unlock_irqrestore(&cur_pad->qlock, flags);
+-
+-    ret = vvcam_isp_qbuf_event(isp_dev, pad_buf->pad, pad_buf->buf);
+-
++
++    if (pad_buf->pad >= VVCAM_ISP_PAD_NR || !pad_buf->buf)
++        return -EINVAL;
++
++    pad = &isp_dev->pad_data[pad_buf->pad];
++    mutex_lock(&pad->queue_lock);
++    ret = k230_capture_insert(&pad->queue, pad_buf->buf->sequence, pad_buf->buf);
++    mutex_unlock(&pad->queue_lock);
++    if (ret)
++        return ret;
++
++    /* The daemon can complete a buffer while acknowledging an event. */
++    return vvcam_isp_qbuf_event(isp_dev, pad_buf->pad, pad_buf->buf);
++}
++
++static void vvcam_isp_set_queue_stream(struct vvcam_isp_pad_data *pad, bool enable)
++{
++    mutex_lock(&pad->queue_lock);
++    WRITE_ONCE(pad->stream, enable);
++    if (!enable)
++        k230_capture_clear(&pad->queue);
++    mutex_unlock(&pad->queue_lock);
++}
++
++static int vvcam_isp_pad_s_stream(struct v4l2_subdev *sd, void *arg)
++{
++    struct vvcam_pad_stream_status *stream = arg;
++    struct vvcam_isp_dev *isp_dev = v4l2_get_subdevdata(sd);
++    struct vvcam_isp_pad_data *pad;
++    int ret;
++
++    if (stream->pad >= VVCAM_ISP_PAD_NR)
++        return -EINVAL;
++
++    pad = &isp_dev->pad_data[stream->pad];
++    vvcam_isp_set_queue_stream(pad, stream->status);
++    ret = vvcam_isp_s_stream_event(isp_dev, stream->pad, stream->status);
++    if (ret && stream->status)
++        vvcam_isp_set_queue_stream(pad, false);
++    if (!ret && stream->status)
++        dev_info_once(isp_dev->dev, "K230 Rust ISP capture queue active\n");
+     return ret;
+ }
+ 
+-static int vvcam_isp_pad_s_stream(struct v4l2_subdev *sd, void *arg)
+-{
+-    struct vvcam_pad_stream_status *pad_stream = (struct vvcam_pad_stream_status *)arg;
+-    struct vvcam_isp_dev *isp_dev = v4l2_get_subdevdata(sd);
+-    int ret;
+-
+-    isp_dev->pad_data[pad_stream->pad].stream = pad_stream->status;
+-
+-    if (pad_stream->status == 0 ) {
+-        INIT_LIST_HEAD(&isp_dev->pad_data[pad_stream->pad].queue);
+-    }
+-    ret = vvcam_isp_s_stream_event(isp_dev, pad_stream->pad, pad_stream->status);
+-
++static int vvcam_isp_deliver_buf(struct vvcam_isp_dev *isp_dev, u32 index,
++                                  struct vvcam_vb2_buffer *buf)
++{
++    struct media_pad *pad;
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
++    pad = media_pad_remote_pad_first(&isp_dev->pads[index]);
++#else
++    pad = media_entity_remote_pad(&isp_dev->pads[index]);
++#endif
++    if (!pad)
++        return -EINVAL;
++
++    if (is_media_entity_v4l2_subdev(pad->entity)) {
++        struct v4l2_subdev *subdev = media_entity_to_v4l2_subdev(pad->entity);
++        struct vvcam_pad_buf result = { .pad = pad->index, .buf = buf };
++
++        return v4l2_subdev_call(subdev, core, ioctl, VVCAM_PAD_BUF_DONE, &result);
++    }
++
++    if (is_media_entity_v4l2_video_device(pad->entity)) {
++        struct video_device *video = media_entity_to_video_device(pad->entity);
++
++        if (buf->sequence < video->queue->num_buffers &&
++            buf->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE)
++            vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
++    }
++
++    return 0;
++}
++
++static int vvcam_isp_buf_done(struct v4l2_subdev *sd, void *arg)
++{
++    const struct vvcam_isp_buf *event = arg;
++    struct vvcam_isp_dev *isp_dev = v4l2_get_subdevdata(sd);
++    struct vvcam_isp_pad_data *pad;
++    struct vvcam_vb2_buffer *buf;
++    int ret = 0;
++
++    if (event->pad >= VVCAM_ISP_PAD_NR || event->index >= K230_CAPTURE_SLOTS)
++        return -EINVAL;
++
++    pad = &isp_dev->pad_data[event->pad];
++    /*
++     * Serialize delivery with stop. Once stop returns, vb2 can release ACTIVE
++     * buffers with no completion retaining one of their pointers.
++     */
++    mutex_lock(&pad->queue_lock);
++    if (!pad->stream) {
++        ret = -EINVAL;
++    } else {
++        buf = k230_capture_take(&pad->queue, event->index);
++        if (buf)
++            ret = vvcam_isp_deliver_buf(isp_dev, event->pad, buf);
++    }
++    mutex_unlock(&pad->queue_lock);
+     return ret;
+-}
+-
+-static int vvcam_isp_buf_done(struct v4l2_subdev *sd, void *arg)
+-{
+-    struct vvcam_isp_buf ubuf;
+-    struct vvcam_isp_pad_data *cur_pad;
+-    struct vvcam_isp_dev *isp_dev = v4l2_get_subdevdata(sd);
+-    unsigned long flags;
+-    struct vvcam_vb2_buffer *pos, *next;
+-    struct vvcam_vb2_buffer *buf = NULL;
+-    struct media_pad *pad;
+-    struct v4l2_subdev *subdev;
+-    struct video_device *video;
+-    struct vvcam_pad_buf pad_buf;
+-    int ret;
+-
+-    memcpy(&ubuf, arg, sizeof(struct vvcam_isp_buf));
+-
+-    cur_pad = &isp_dev->pad_data[ubuf.pad];
+-
+-    if (list_empty(&cur_pad->queue) || (cur_pad->stream == 0))
+-        return -EINVAL;
+-
+-    spin_lock_irqsave(&cur_pad->qlock, flags);
+-    list_for_each_entry_safe(pos, next, &cur_pad->queue, list) {
+-        if (pos && (pos->sequence == ubuf.index)) {
+-           buf = pos;
+-           list_del(&pos->list);
+-           break;
+-        }
+-    }
+-    spin_unlock_irqrestore(&cur_pad->qlock, flags);
+-
+-    if (buf) {
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+-        pad = media_pad_remote_pad_first(&isp_dev->pads[ubuf.pad]);
+-#else
+-        pad = media_entity_remote_pad(&isp_dev->pads[ubuf.pad]);
+-#endif
+-        if (!pad)
+-            return -EINVAL;
+-        if (is_media_entity_v4l2_subdev(pad->entity)) {
+-
+-            subdev = media_entity_to_v4l2_subdev(pad->entity);
+-            memset(&pad_buf, 0, sizeof(pad_buf));
+-            pad_buf.pad = pad->index;
+-            pad_buf.buf = buf;
+-            ret = v4l2_subdev_call(subdev, core, ioctl, VVCAM_PAD_BUF_DONE, &pad_buf);
+-            if (ret)
+-                return ret;
+-
+-        } else if (is_media_entity_v4l2_video_device(pad->entity)){
+-            video = media_entity_to_video_device(pad->entity);
+-            if (buf->sequence < video->queue->num_buffers) {
+-                if (buf->vb.vb2_buf.state == VB2_BUF_STATE_ACTIVE) {
+-                    vb2_buffer_done(&buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
+-                }
+-            }
+-        }
+-    }
+-
+-    return 0;
+ }
+ 
+ static int vvcam_isp_queryctrl(struct v4l2_subdev *sd,void *arg)
+@@ -1030,8 +1042,8 @@
+                 break;
+         }
+ 
+-        INIT_LIST_HEAD(&isp_dev->pad_data[pad].queue);
+-        spin_lock_init(&isp_dev->pad_data[pad].qlock);
++        k230_capture_clear(&isp_dev->pad_data[pad].queue);
++        mutex_init(&isp_dev->pad_data[pad].queue_lock);
+     }
+ 
+     return 0;
+--- a/buildroot-overlay/package/vvcam/v4l2/isp/isp_ctrl/exposure/vvcam_isp_exposure.c
++++ b/buildroot-overlay/package/vvcam/v4l2/isp/isp_ctrl/exposure/vvcam_isp_exposure.c
+@@ -25,7 +25,7 @@
+ 
+     base = (isp_dev->ctrl_pad / VVCAM_ISP_PORT_PAD_NR) * VVCAM_ISP_PORT_PAD_NR;
+     for (i = 0; i < VVCAM_ISP_PORT_PAD_NR; i++) {
+-        if (isp_dev->pad_data[base + i].stream)
++        if (READ_ONCE(isp_dev->pad_data[base + i].stream))
+             return true;
+     }
+ 
+--- a/buildroot-overlay/package/vvcam/v4l2/video/vvcam_video_register.c
++++ b/buildroot-overlay/package/vvcam/v4l2/video/vvcam_video_register.c
+@@ -1300,6 +1300,7 @@
+     struct v4l2_subdev *subdev;
+     struct vvcam_pad_stream_status stream_status;
+     int ret = -EINVAL;
++    unsigned int i;
+ 
+     subdev = vvcam_video_remote_subdev(vvcam_vdev);
+     if (subdev) {
+@@ -1314,6 +1315,12 @@
+         ret = v4l2_subdev_call(subdev, core, ioctl, VVCAM_PAD_S_STREAM, &stream_status);
+     }
+ 
++    if (ret) {
++        for (i = 0; i < queue->num_buffers; i++) {
++            if (queue->bufs[i]->state == VB2_BUF_STATE_ACTIVE)
++                vb2_buffer_done(queue->bufs[i], VB2_BUF_STATE_QUEUED);
++        }
++    }
+     return ret;
+ }
+ 
+--- a/buildroot-overlay/package/vvcam/v4l2/isp/Makefile
++++ b/buildroot-overlay/package/vvcam/v4l2/isp/Makefile
+@@ -72,3 +72,17 @@
+ vvcam_isp_subdev-objs			+= isp_ctrl/vvcam_isp_ctrl.o
+ 
+ obj-m		+= vvcam_isp_subdev.o
++
++vvcam_isp_subdev-y += k230-vvcam-queue.o
++
++targets += k230-vvcam-queue.o
++
++quiet_cmd_k230_vvcam_queue = RUSTC   $@
++      cmd_k230_vvcam_queue = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_vvcam_queue --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/../../mipi/k230-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-vvcam-queue.o: $(src)/k230-vvcam-queue.rs $(src)/../../mipi/k230-rust.lds FORCE
++	$(call if_changed,k230_vvcam_queue)
+--- a/buildroot-overlay/package/vvcam/Makefile
++++ b/buildroot-overlay/package/vvcam/Makefile
+@@ -30,7 +30,7 @@
+ 
+ obj-m			+= vvcam_isp.o
+ 
+-vvcam_vb-objs					:= vb/vvcam_vb_platform.o vb/vvcam_cma.o vb/vvcam_vb_driver.o vb/vvcam_vb_procfs.o vb/vvcam_mmz.o
++vvcam_vb-objs					:= vb/vvcam_vb_platform.o vb/vvcam_cma.o vb/vvcam_vb_driver.o vb/vvcam_vb_procfs.o vb/vvcam_mmz.o vb/k230-vvcam-dma.o
+ 
+ obj-m			+= vvcam_vb.o
+ 
+@@ -39,3 +39,15 @@
+ vvcam_video-objs				:= v4l2/video/vvcam_video_platform.o v4l2/video/vvcam_video_register.o v4l2/video/vvcam_video_event.o v4l2/video/vvcam_video_m2m_register.o v4l2/video/vvcam_video_driver.o
+ 
+ obj-m		+= vvcam_video.o
++
++targets += vb/k230-vvcam-dma.o
++
++quiet_cmd_k230_vvcam_dma = RUSTC   $@
++      cmd_k230_vvcam_dma = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_vvcam_dma --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/mipi/k230-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/vb/k230-vvcam-dma.o: $(src)/vb/k230-vvcam-dma.rs $(src)/mipi/k230-rust.lds FORCE
++	$(call if_changed,k230_vvcam_dma)
+--- a/buildroot-overlay/package/vvcam/vb/vvcam_cma.h
++++ b/buildroot-overlay/package/vvcam/vb/vvcam_cma.h
+@@ -56,19 +56,20 @@
+ 
+ #define VVCAM_CMA_BUF_NAME_LEN 32
+ 
++#include <linux/refcount.h>
++#include "k230-vvcam-ownership.h"
++
+ struct vvcam_cma_buf {
++    struct k230_dma_buffer node;
++    refcount_t refs;
++    struct device *dev;
++    void *cpu;
+     char name[VVCAM_CMA_BUF_NAME_LEN];
+-    struct list_head list;
+-    dma_addr_t phys_addr;
+-    unsigned long size;
+-    void *virt_addr;
+-    void *private;
+ };
+ 
+ struct vvcam_cma {
+     struct device *dev;
+-    struct list_head buf_list;
+-    spinlock_t lock;
++    struct k230_dma_buffer *head;
+ };
+ 
+ int vvcam_cma_create(void *allocator, struct device *dev);
+--- a/buildroot-overlay/package/vvcam/vb/vvcam_cma.c
++++ b/buildroot-overlay/package/vvcam/vb/vvcam_cma.c
+@@ -67,256 +67,151 @@
+ #include "vvcam_cma.h"
+ #include "vvcam_vb_driver.h"
+ 
+-static int vvcam_cma_alloc(struct file *file,
+-            unsigned long *paddr, unsigned long size, char *name);
+-static int vvcam_cma_mmap(struct file *file, struct vm_area_struct *vma);
+-static int vvcam_cma_free(struct file *file, unsigned long paddr);
+-static int vvcam_cma_free_all(struct file *file);
+-
+-static void *vvcam_alloc_cma_buf_attr(struct vvcam_cma *cma)
+-{
+-    return devm_kzalloc(cma->dev, sizeof(struct vvcam_cma_buf), GFP_KERNEL);
+-}
+-
+-static void vvcam_free_cma_buf_attr(struct vvcam_cma *cma,
+-            struct vvcam_cma_buf *cma_buf)
+-{
+-    devm_kfree(cma->dev, cma_buf);
++struct k230_dma_buffer *k230_dma_new(void *ctx, size_t backing, const char *name)
++{
++    struct device *dev = ctx;
++    struct vvcam_cma_buf *buf;
++    dma_addr_t dma;
++
++    buf = kzalloc(sizeof(*buf), GFP_KERNEL);
++    if (!buf)
++        return NULL;
++
++    buf->cpu = dma_alloc_coherent(dev, backing, &dma, GFP_KERNEL | GFP_DMA);
++    if (!buf->cpu) {
++        kfree(buf);
++        return NULL;
++    }
++    buf->dev = get_device(dev);
++    buf->node.dma = dma;
++    buf->node.backing = backing;
++    refcount_set(&buf->refs, 1);
++    strscpy(buf->name, name, sizeof(buf->name));
++    return &buf->node;
++}
++
++void k230_dma_put(struct k230_dma_buffer *node)
++{
++    struct vvcam_cma_buf *buf = container_of(node, struct vvcam_cma_buf, node);
++
++    if (!refcount_dec_and_test(&buf->refs))
++        return;
++
++    dma_free_coherent(buf->dev, node->backing, buf->cpu, node->dma);
++    put_device(buf->dev);
++    kfree(buf);
++}
++
++static struct vvcam_cma *vvcam_file_cma(struct file *file)
++{
++    struct vvcam_vb_dev *vb = file->private_data;
++
++    return vb->allocator.mm_dev;
++}
++
++static int vvcam_cma_alloc(struct file *file, unsigned long *addr,
++                           unsigned long size, char *name)
++{
++    struct vvcam_cma *cma = vvcam_file_cma(file);
++    int ret;
++
++    ret = k230_vvcam_dma_alloc(&cma->head, cma->dev, file, size, PAGE_SIZE, name, addr);
++    if (!ret)
++        dev_info_once(cma->dev, "K230 Rust VVCAM DMA registry active\n");
++    return ret;
++}
++
++static void vvcam_cma_vma_open(struct vm_area_struct *vma)
++{
++    struct vvcam_cma_buf *buf = vma->vm_private_data;
++
++    refcount_inc(&buf->refs);
++}
++
++static void vvcam_cma_vma_close(struct vm_area_struct *vma)
++{
++    struct vvcam_cma_buf *buf = vma->vm_private_data;
++
++    k230_dma_put(&buf->node);
++}
++
++static const struct vm_operations_struct vvcam_cma_vm_ops = {
++    .open = vvcam_cma_vma_open,
++    .close = vvcam_cma_vma_close,
++};
++
++static int vvcam_cma_mmap(struct file *file, struct vm_area_struct *vma)
++{
++    struct vvcam_cma *cma = vvcam_file_cma(file);
++    u64 address;
++    struct k230_dma_buffer *node;
++    struct vvcam_cma_buf *buf;
++    int ret;
++
++    if (vma->vm_pgoff > U64_MAX >> PAGE_SHIFT)
++        return -EINVAL;
++    address = (u64)vma->vm_pgoff << PAGE_SHIFT;
++
++    /* The existing ABI takes a DMA base as the mmap file offset. */
++    node = k230_vvcam_dma_mapping(cma->head, file, address,
++                                  vma->vm_end - vma->vm_start);
++    if (!node)
++        return -EINVAL;
++    buf = container_of(node, struct vvcam_cma_buf, node);
++    vma->vm_pgoff = 0;
++    ret = dma_mmap_coherent(buf->dev, vma, buf->cpu, node->dma, node->backing);
++    if (ret)
++        return ret;
++    vma->vm_ops = &vvcam_cma_vm_ops;
++    vma->vm_private_data = buf;
++    vvcam_cma_vma_open(vma);
++    return 0;
++}
++
++static int vvcam_cma_free(struct file *file, unsigned long address)
++{
++    struct vvcam_cma *cma = vvcam_file_cma(file);
++
++    return k230_vvcam_dma_free(&cma->head, file, address);
++}
++
++static int vvcam_cma_free_all(struct file *file)
++{
++    struct vvcam_cma *cma = vvcam_file_cma(file);
++
++    k230_vvcam_dma_free_all(&cma->head, file);
++    return 0;
+ }
+ 
+ int vvcam_cma_create(void *allocator, struct device *dev)
+ {
++    struct vvcam_vb_mm_allocator *ops = allocator;
+     struct vvcam_cma *cma;
+-    struct vvcam_vb_mm_allocator *pallocator =
+-                (struct vvcam_vb_mm_allocator *)allocator;
+-    int ret = 0;
+-
+-    cma = (struct vvcam_cma *)devm_kzalloc(dev, sizeof(struct vvcam_cma), GFP_KERNEL);
++
++    cma = devm_kzalloc(dev, sizeof(*cma), GFP_KERNEL);
+     if (!cma)
+         return -ENOMEM;
++
+     cma->dev = dev;
+-    
+-    // if (!dev->dma_mask)
+-    //     dev->dma_mask = &dev->coherent_dma_mask;
+-    // ret = dma_set_coherent_mask(dev, DMA_BIT_MASK(32));
+-    // if (ret) {
+-    //     return ret;
+-    // }
+-
+-    INIT_LIST_HEAD(&cma->buf_list);
+-
+-    pallocator->mm_dev = cma;
+-    pallocator->alloc = vvcam_cma_alloc;
+-    pallocator->mmap = vvcam_cma_mmap;
+-    pallocator->free = vvcam_cma_free;
+-    pallocator->free_all = vvcam_cma_free_all;
+-    return 0;
+-}
+-
+-int vvcam_cma_alloc(struct file *file,
+-             unsigned long *paddr, unsigned long size, char *name)
+-{
+-    struct vvcam_cma *cma;
+-    struct vvcam_vb_dev *vb_dev;
+-    struct vvcam_cma_buf *cma_buf = NULL;
+-    unsigned long mcm_size = 0;
+-
+-    vb_dev = file->private_data;
+-    cma = vb_dev->allocator.mm_dev;
+-
+-    mcm_size = size ;//+ (1024*1024);
+-
+-    cma_buf = vvcam_alloc_cma_buf_attr(cma);
+-    if (!cma_buf)
+-        return -ENOMEM;
+-
+-    
+-    cma_buf->virt_addr = dma_alloc_coherent(cma->dev, mcm_size, &(cma_buf->phys_addr), GFP_KERNEL | GFP_DMA);
+-    
+-    if (!cma_buf->virt_addr) {
+-        vvcam_free_cma_buf_attr(cma, cma_buf);
+-        return -ENOMEM;
+-    }
+-
+-    cma_buf->size = mcm_size;
+-    strncpy(cma_buf->name, name, sizeof(cma_buf->name));
+-    cma_buf->private = file;
+-    list_add_tail(&cma_buf->list, &cma->buf_list);
+-
+-    *paddr = cma_buf->phys_addr;
+-
+-    printk("vvcam_cma_alloc *paddr is %x  size is %ld \n", *paddr, mcm_size);
+-    
+-    return 0;
+-}
+-
+-
+-static const struct vm_operations_struct mmap_mem_ops = {
+-#ifdef CONFIG_HAVE_IOREMAP_PROT
+-	.access = generic_access_phys
+-#endif
+-};
+-
+-
+-static int vvcam_cma_mmap(struct file *file, struct vm_area_struct *vma)
+-{
+-    struct device *dev = file->private_data;
+-    unsigned long size = 0;
+-    struct vvcam_vb_dev *vb_dev;
+-    struct vvcam_cma *cma;
+-    struct vvcam_cma_buf *cma_buf = NULL;
+-#if 1
+-    vb_dev = file->private_data;
+-    cma = vb_dev->allocator.mm_dev;
+-
+-    if (list_empty(&cma->buf_list))
+-        return -1;
+-
+-    size = vma->vm_end - vma->vm_start;
+-
+-    list_for_each_entry(cma_buf, &cma->buf_list, list) {
+-        if (!cma_buf) {
+-            continue;
+-        }
+-        if ((cma_buf->phys_addr >> PAGE_SHIFT) == vma->vm_pgoff) {
+-            break;
+-        }
+-    }
+-
+-    if (!cma_buf)
+-        return -EAGAIN;
+-
+-    // vma->vm_pgoff = 0;
+-
+-    // printk("vvcam_cma_mmap vma->vm_start is %lx vma->vm_end is %lx vma->vm_pgoff is %lx \n",
+-    //         vma->vm_start, vma->vm_end, vma->vm_pgoff);
+-
+-    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+-
+-    vma->vm_ops = &mmap_mem_ops;
+-    
+-
+-    // return dma_mmap_coherent(dev, vma, cma_buf->virt_addr,
+-    //         cma_buf->phys_addr, size);
+-
+-    if (remap_pfn_range(vma, vma->vm_start, vma->vm_pgoff, size,
+-			    vma->vm_page_prot)) {
+-		return -EAGAIN;
+-	}
+-
+-    return  0;
+-#else 
+-
+-    printk("vvcam_cma_mmap vma->vm_start is %lx vma->vm_end is %lx vma->vm_pgoff is %lx \n",
+-            vma->vm_start, vma->vm_end, vma->vm_pgoff);
+-
+-    // 设置页保护标志（非缓存模式）
+-    vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+-
+-    // 将物理地址映射到用户虚拟地址
+-    ret = dma_mmap_coherent(dev, vma, cma_buf->virt_addr, dma_handle);
+-    if (ret)
+-        return ret;
+-
+-    return 0;
+-
+-#endif 
+-}
+-
+-static int vvcam_cma_free(struct file *file, unsigned long paddr)
+-{
+-    struct vvcam_vb_dev *vb_dev;
+-    struct vvcam_cma *cma;
+-    struct vvcam_cma_buf *cma_buf = NULL;
+-
+-    vb_dev = file->private_data;
+-    cma = vb_dev->allocator.mm_dev;
+-
+-    if (list_empty(&cma->buf_list))
+-        return -1;
+-
+-    list_for_each_entry(cma_buf, &cma->buf_list, list) {
+-        if (cma_buf->phys_addr == paddr) {
+-            break;
+-        }
+-    }
+-
+-    if (cma_buf == NULL)
+-        return -1;
+-
+-    list_del(&cma_buf->list);
+-    dma_free_coherent(cma->dev, cma_buf->size,
+-                cma_buf->virt_addr, cma_buf->phys_addr);
+-
+-    printk("size is %ld cma_buf->phys_addr is %llx \n",cma_buf->size, cma_buf->phys_addr);
+-
+-    vvcam_free_cma_buf_attr(cma, cma_buf);
+-
+-    return 0;
+-}
+-
+-int vvcam_cma_free_all(struct file *file)
+-{
+-    struct vvcam_vb_dev *vb_dev;
+-    struct vvcam_cma *cma;
+-    struct vvcam_cma_buf *cma_buf = NULL, *tmp_cma_buf;
+-
+-    vb_dev = file->private_data;
+-    cma = vb_dev->allocator.mm_dev;
+-
+-    if (list_empty(&cma->buf_list))
+-        return 0;
+-
+-    list_for_each_entry_safe(cma_buf, tmp_cma_buf, &cma->buf_list, list) {
+-        if (!cma)
+-            continue;
+-        if (cma_buf->private == file) {
+-            list_del(&cma_buf->list);
+-            dma_free_coherent(cma->dev, cma_buf->size,
+-                        cma_buf->virt_addr, cma_buf->phys_addr);
+-            vvcam_free_cma_buf_attr(cma, cma_buf);
+-        }
+-    }
+-
++    ops->mm_dev = cma;
++    ops->alloc = vvcam_cma_alloc;
++    ops->mmap = vvcam_cma_mmap;
++    ops->free = vvcam_cma_free;
++    ops->free_all = vvcam_cma_free_all;
+     return 0;
+ }
+ 
+ int vvcam_cma_cache_sync(struct vvcam_cma *cma, struct file *file,
+-            unsigned long paddr, unsigned long size,
+-            enum dma_data_direction dir)
+-{
+-    struct vvcam_cma_buf *buf;
+-    unsigned long offset;
+-
+-    if (!cma || !file || !paddr || !size)
++                         unsigned long address, unsigned long size,
++                         enum dma_data_direction dir)
++{
++    if (!k230_vvcam_dma_sync_range(cma->head, file, address, size))
+         return -EINVAL;
+ 
+-    if (paddr + size < paddr)
+-        return -EINVAL;
+-
+-    list_for_each_entry(buf, &cma->buf_list, list) {
+-        unsigned long buf_end;
+-
+-        if (buf->private != file)
+-            continue;
+-
+-        buf_end = buf->phys_addr + buf->size;
+-        if (paddr < buf->phys_addr || paddr >= buf_end)
+-            continue;
+-
+-        offset = paddr - buf->phys_addr;
+-        if (size > buf->size - offset)
+-            return -EINVAL;
+-
+-        if (dir == DMA_TO_DEVICE)
+-            dma_sync_single_for_device(cma->dev, buf->phys_addr + offset,
+-                           size, DMA_TO_DEVICE);
+-        else
+-            dma_sync_single_for_cpu(cma->dev, buf->phys_addr + offset,
+-                          size, DMA_FROM_DEVICE);
+-
+-        return 0;
+-    }
+-
+-    return -ENOENT;
+-}
++    /* dma_alloc_coherent memory needs ordering rather than streaming DMA sync. */
++    if (dir == DMA_TO_DEVICE)
++        dma_wmb();
++    else
++        dma_rmb();
++    return 0;
++}
+--- a/buildroot-overlay/package/vvcam/vb/vvcam_vb_procfs.c
++++ b/buildroot-overlay/package/vvcam/vb/vvcam_vb_procfs.c
+@@ -178,20 +178,19 @@
+ static int vvcam_vb_get_cma_info(struct vvcam_cma *cma,
+                 struct list_head *mm_list, unsigned long *used)
+ {
+-    struct vvcam_cma_buf *cma_buf = NULL;
++    struct k230_dma_buffer *node;
++    struct vvcam_cma_buf *cma_buf;
+     struct mmb_info *mbi = NULL;
+     struct filed_mmb *fmb = NULL, *tmp = NULL;
+ 
+-    list_for_each_entry(cma_buf, &cma->buf_list, list) {
++    for (node = cma->head; node; node = node->next) {
++        cma_buf = container_of(node, struct vvcam_cma_buf, node);
+         fmb = NULL;
+-        if (!cma_buf) {
+-            break;
+-        }
+         list_for_each_entry(tmp, mm_list, list) {
+             if (!tmp) {
+                 break;
+             }
+-            if (tmp->private == cma_buf->private) {
++            if (tmp->private == node->owner) {
+                 fmb = tmp;
+                 tmp = NULL;
+                 break;
+@@ -214,12 +213,12 @@
+             return -ENOMEM;
+         }
+ 
+-        fmb->private = cma_buf->private;
++        fmb->private = node->owner;
+         memcpy(mbi->name, cma_buf->name, sizeof(mbi->name));
+-        mbi->paddr = cma_buf->phys_addr;
+-        mbi->size = cma_buf->size;
+-
+-        *used += cma_buf->size;
++        mbi->paddr = node->dma;
++        mbi->size = node->size;
++
++        *used += node->size;
+ 
+         list_add_tail(&mbi->list, &fmb->mbi_list);
+     }
+@@ -251,9 +250,11 @@
+         break;
+     
+     case VVCAM_VB_CMA:
++        mutex_lock(&vb_proc->vb_dev->mlock);
+         ret = vvcam_vb_get_cma_info(
+             (struct vvcam_cma*)vb_proc->vb_dev->allocator.mm_dev,
+             &mm_list, &used);
++        mutex_unlock(&vb_proc->vb_dev->mlock);
+         break;
+     
+     default:
+--- a/buildroot-overlay/package/vvcam/vb/vvcam_vb_driver.c
++++ b/buildroot-overlay/package/vvcam/vb/vvcam_vb_driver.c
+@@ -194,7 +194,10 @@
+         ret = vvcam_vb_alloc(file, &vb_mem);
+         if (ret)
+             break;
+-        ret = copy_to_user((void __user *)arg, &vb_mem, sizeof(vb_mem));
++        if (copy_to_user((void __user *)arg, &vb_mem, sizeof(vb_mem))) {
++            vvcam_vb_free(file, &vb_mem);
++            ret = -EFAULT;
++        }
+         break;
+     case VVCAM_VB_FREE:
+         ret = copy_from_user(&vb_mem, (void __user *)arg, sizeof(vb_mem));

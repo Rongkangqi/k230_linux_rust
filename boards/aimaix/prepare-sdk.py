@@ -175,17 +175,24 @@ def patch_applied(patch):
 
 legacy_sensor_patch = Path(__file__).with_name("0062-vvcam-gc2093-aimaix.patch")
 rust_camera_patch = Path(__file__).with_name("0065-vvcam-rust-camera.patch")
-if not patch_applied(rust_camera_patch):
-    if not patch_applied(legacy_sensor_patch):
-        subprocess.run(["git", "apply", str(legacy_sensor_patch.resolve())], cwd=sdk, check=True)
-    subprocess.run(["git", "apply", str(rust_camera_patch.resolve())], cwd=sdk, check=True)
+vvcam_ownership_patch = Path(__file__).with_name("0068-vvcam-rust-buffer-ownership.patch")
+if not patch_applied(vvcam_ownership_patch):
+    if not patch_applied(rust_camera_patch):
+        if not patch_applied(legacy_sensor_patch):
+            subprocess.run(["git", "apply", str(legacy_sensor_patch.resolve())], cwd=sdk, check=True)
+        subprocess.run(["git", "apply", str(rust_camera_patch.resolve())], cwd=sdk, check=True)
+    subprocess.run(["git", "apply", str(vvcam_ownership_patch.resolve())], cwd=sdk, check=True)
 
 camera = driver.parent / "k230-camera"
+ownership = driver.parent / "k230-vvcam"
 vvcam = overlay / "package/vvcam"
 for src, dst in (
     (camera / "gc2093.rs", vvcam / "src/k230-gc2093.rs"),
     (camera / "csi.rs", vvcam / "mipi/k230-csi-rust.rs"),
     (driver / "kernel.lds", vvcam / "mipi/k230-rust.lds"),
+    (ownership / "ownership.h", vvcam / "v4l2/common/k230-vvcam-ownership.h"),
+    (ownership / "dma.rs", vvcam / "vb/k230-vvcam-dma.rs"),
+    (ownership / "queue.rs", vvcam / "v4l2/isp/k230-vvcam-queue.rs"),
 ):
     shutil.copyfile(src, dst)
 
