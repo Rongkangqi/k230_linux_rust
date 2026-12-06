@@ -66,7 +66,7 @@ adb push scripts/verify-pdm-adc.py /tmp/verify-pdm-adc.py
 adb shell 'python3 /tmp/verify-pdm-adc.py --adc-rounds 100'
 ```
 
-媒体回归前先退出占用 DRM 的持续预览。固定输入为 ramp、tiles 和 bus 场景，每种输入比对 320、640 两款模型产生的张量及检测 CSV SHA-256。两轮使用同一份 [6 组推理基线](verification/pdma-sdma-baseline.tsv)。实时回归读取 GC2093 的 8 位标注地址 `0x7E` 对应 Linux 7 位地址 `0x3F`，在运行预览时再次确认芯片 ID `0x2093`。
+媒体回归前先退出占用 DRM 的持续预览。固定输入为 ramp、tiles 和 bus 场景，每种输入比对 320、640 两款模型产生的张量及检测 CSV SHA-256。两轮使用同一份 [6 组推理基线](verification/pdma-sdma-baseline.tsv)。实时回归使用 GC2093 的 Linux 7 位地址 `0x7E`，线上写/读地址字节分别为 `0xFC` 和 `0xFD`，在运行预览时再次确认芯片 ID `0x2093`。
 
 ```bash
 adb push bus-640x360.rgb /tmp/bus-640x360.rgb
