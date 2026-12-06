@@ -1,0 +1,198 @@
+--- a/drivers/misc/canaan/gnne/k230_gnne.c
++++ b/drivers/misc/canaan/gnne/k230_gnne.c
+@@ -38,17 +38,10 @@
+ #include <linux/clk.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/capability.h>
+-#include <linux/atomic.h>
+-
+-#define gnne_writeq(v, addr)                       \
+-	{                                         \
+-		(*(u64 *)((size_t)(addr))) = (v); \
+-	}
+ 
+ struct gnne_plat {
+ 	struct resource *res;
+ 	void __iomem *regs;
+-	char *gnne_reg;
+ 	int major;
+ 	int minor;
+ 	int irq;
+@@ -59,22 +52,26 @@
+ };
+ 
+ static struct gnne_plat *plat;
+-static atomic_t gnne_int_flag = ATOMIC_INIT(0);
+ static int gnne_fasync_flag;
+ DECLARE_WAIT_QUEUE_HEAD(gnne_waitq);
+ struct fasync_struct *gnne_fasync;
+ 
+ static DEFINE_MUTEX(gnne_mutex);
+ 
+-static void gnne_interrupt_clear(void)
+-{
+-	gnne_writeq(0x400000004, (plat->gnne_reg + 0x128));
++extern void k230_gnne_rust_irq(void __iomem *regs);
++extern int k230_gnne_rust_take_irq(void);
++
++void k230_gnne_write64(void __iomem *regs, u32 offset, u64 value);
++void k230_gnne_write64(void __iomem *regs, u32 offset, u64 value)
++{
++	writeq(value, regs + offset);
+ }
+ 
+ static irqreturn_t gnne_irq(int irq, void *dev_id)
+ {
+-	gnne_interrupt_clear();
+-	atomic_set(&gnne_int_flag, 1);
++	struct gnne_plat *device = dev_id;
++
++	k230_gnne_rust_irq(device->regs);
+ 	wake_up_interruptible(&gnne_waitq);
+ 
+ 	if (gnne_fasync_flag)
+@@ -100,7 +97,7 @@
+ 	unsigned int ret = 0;
+ 
+ 	poll_wait(file, &gnne_waitq, wait);
+-	if (atomic_cmpxchg(&gnne_int_flag, 1, 0))
++	if (k230_gnne_rust_take_irq())
+ 		ret |= POLLIN;
+ 
+ 	return ret;
+@@ -111,13 +108,13 @@
+ 	if (!capable(CAP_SYS_RAWIO))
+ 		return -EPERM;
+ 
+-	atomic_set(&gnne_int_flag, 0);
++	k230_gnne_rust_take_irq();
+ 	return 0;
+ }
+ 
+ static int gnne_release(struct inode *inode, struct file *filp)
+ {
+-	atomic_set(&gnne_int_flag, 0);
++	k230_gnne_rust_take_irq();
+ 	return 0;
+ }
+ 
+@@ -190,6 +187,11 @@
+ 		goto error;
+ 	}
+ 
++	if (resource_size(res) < 0x130) {
++		dev_err(&pdev->dev, "register resource is too small\n");
++		return -EINVAL;
++	}
++
+ 	plat = kzalloc(sizeof(struct gnne_plat), GFP_KERNEL);
+ 	if (!plat) {
+ 		err = -ENOMEM;
+@@ -205,19 +207,22 @@
+ 		goto cleanup_kmem;
+ 	}
+ 
+-	err = request_irq(plat->irq, gnne_irq, 0, "t0", NULL);
+-	if (err) {
+-		pr_err("Gnne request irq err %d\n", err);
+-		goto cleanup_kmem;
+-	}
+-
+ 	plat->regs = ioremap(res->start, resource_size(res));
+ 	if (!plat->regs) {
+ 		pr_err("could not remap register memory\n");
+ 		err = -ENOMEM;
+-		goto cleanup_irq;
+-	}
+-	plat->gnne_reg = plat->regs;
++		goto cleanup_kmem;
++	}
++
++	err = ai_enable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
++	if (err)
++		goto cleanup_ioremap;
++
++	err = request_irq(plat->irq, gnne_irq, 0, "k230-gnne", plat);
++	if (err) {
++		dev_err(&pdev->dev, "could not request IRQ: %d\n", err);
++		goto cleanup_power;
++	}
+ 
+ 	plat->major = 0;
+ 	plat->minor = 0;
+@@ -226,14 +231,14 @@
+ 	if (err) {
+ 		pr_err("k230-gnne: can't get major %d\n",
+ 			plat->major);
+-		goto cleanup_ioremap;
++		goto cleanup_irq;
+ 	}
+ 	plat->major = MAJOR(dev);
+ 
+ 	plat->class = class_create("k230_gnne_class");
+ 	if (IS_ERR(plat->class)) {
+ 		err = PTR_ERR(plat->class);
+-		goto cleanup_ioremap;
++		goto cleanup_chrdev;
+ 	}
+ 
+ 	devno = MKDEV(plat->major, plat->minor);
+@@ -254,21 +259,21 @@
+ 		goto cleanup_cdev;
+ 	}
+ 
+-	err = ai_enable_power_and_clk(pdev,ARRAY_SIZE(plat->clks),plat->clks);
+-
+-	if(err)
+-		goto cleanup_cdev;
+-
++	dev_info(&pdev->dev, "K230 Rust GNNE completion active\n");
+ 	return 0;
+ 
+ cleanup_cdev:
+ 	cdev_del(&plat->cdev);
+ cleanup_class:
+ 	class_destroy(plat->class);
++cleanup_chrdev:
++	unregister_chrdev_region(dev, 1);
++cleanup_irq:
++	free_irq(plat->irq, plat);
++cleanup_power:
++	ai_disable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
+ cleanup_ioremap:
+ 	iounmap(plat->regs);
+-cleanup_irq:
+-	free_irq(plat->irq, NULL);
+ cleanup_kmem:
+ 	kfree(plat);
+ error:
+@@ -282,9 +287,10 @@
+ 	device_destroy(plat->class, dev);
+ 	cdev_del(&plat->cdev);
+ 	class_destroy(plat->class);
++	unregister_chrdev_region(dev, 1);
++	free_irq(plat->irq, plat);
++	ai_disable_power_and_clk(pdev, ARRAY_SIZE(plat->clks), plat->clks);
+ 	iounmap(plat->regs);
+-	free_irq(plat->irq, NULL);
+-	ai_disable_power_and_clk(pdev,ARRAY_SIZE(plat->clks),plat->clks);
+ 	kfree(plat);
+ 
+ 	return 0;
+--- a/drivers/misc/canaan/gnne/Makefile
++++ b/drivers/misc/canaan/gnne/Makefile
+@@ -1,2 +1,13 @@
++obj-$(CONFIG_K230_GNNE_DRIVER) += k230-gnne.o
++k230-gnne-y := k230_gnne.o k230-gnne-rust.o
++targets += k230-gnne-rust.o
+ 
+-obj-$(CONFIG_K230_GNNE_DRIVER)      = k230_gnne.o
++quiet_cmd_k230_gnne_rust = RUSTC   $@
++      cmd_k230_gnne_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_gnne_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-gnne-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-gnne-rust.o: $(src)/k230-gnne-rust.rs $(src)/../k230-ai-irq.rs $(src)/k230-gnne-rust.lds FORCE
++	$(call if_changed,k230_gnne_rust)

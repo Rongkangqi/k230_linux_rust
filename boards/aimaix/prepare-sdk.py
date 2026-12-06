@@ -187,6 +187,16 @@ ai2d_sources = (
     new_kernel_file(f"drivers/misc/canaan/{name}", source.read_text(encoding="utf-8"))
     for name, source in ai2d_sources
 ))
+shutil.copyfile(Path(__file__).with_name("0073-k230-gnne-rust.patch"),
+                kernel_patches / "0073-k230-gnne-rust.patch")
+gnne_sources = (
+    ("k230-gnne-rust.rs", inference / "gnne.rs"),
+    ("k230-gnne-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0074-k230-gnne-rust-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/misc/canaan/gnne/{name}", source.read_text(encoding="utf-8"))
+    for name, source in gnne_sources
+))
 
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
