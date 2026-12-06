@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+sdk="$(realpath "${1:?Usage: build-app.sh SDK_DIR [CARGO_TARGET_DIR]}")"
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+board=k230_canmv_dongshanpi_lpddr4_defconfig
+out="$sdk/output/$board"
+export CARGO_TARGET_DIR="${2:-"$out/rust-target"}"
+export K230_STAGING="${K230_STAGING:-"$out/staging"}"
+toolchain=/opt/toolchain/Xuantie-900-gcc-linux-6.6.0-glibc-x86_64-V3.0.2/bin
+export K230_CXX="${K230_CXX:-"$toolchain/riscv64-unknown-linux-gnu-g++"}"
+export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER="${CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER:-"$toolchain/riscv64-unknown-linux-gnu-gcc"}"
+
+cd "$repo/apps/yolov8"
+cargo build --locked --offline --release --features board --target riscv64gc-unknown-linux-gnu
+install -Dm755 "$CARGO_TARGET_DIR/riscv64gc-unknown-linux-gnu/release/k230-yolov8" \
+    "$sdk/buildroot-overlay/board/canaan/k230-soc/rootfs_overlay/usr/bin/k230-yolov8"

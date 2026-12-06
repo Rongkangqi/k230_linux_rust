@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+sdk="$(realpath -m "${1:?usage: build-image.sh WSL_SDK_DIR [JOBS]}")"
+jobs="${2:-$(nproc)}"
+commit=7db6f7aa91dc922550f43fc3063317b25f10714e
+conf=k230_canmv_dongshanpi_lpddr4_defconfig
+panel_commit=af781f14b8b559eeec1a9821a485bd001a014a65
+panel_sha=39498cd1215cd92c0cad1fc42a2ab204f38e5bdce9ddb2ed767064d6c8f3fb7e
+
+case "$sdk" in
+    /mnt/[a-z]/*|*" "*) echo "Use a Linux filesystem path without spaces for the SDK." >&2; exit 2 ;;
+esac
+[[ "$jobs" =~ ^[1-9][0-9]*$ ]] || { echo "JOBS must be positive." >&2; exit 2; }
+
+cargo="$(command -v cargo || true)"
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [[ "$cargo" == /* && "$cargo" != /mnt/[a-z]/* && "$cargo" != *" "* ]]; then
+    export PATH="$(dirname -- "$cargo"):$PATH"
+else
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+command -v cargo >/dev/null
+export BR2_PRIMARY_SITE="${BR2_PRIMARY_SITE:-https://download.kendryte.com/k230/downloads/dl}"
+
+if [[ ! -e "$sdk" ]]; then
+    git init "$sdk"
+    git -C "$sdk" remote add origin https://github.com/kendryte/k230_linux_sdk.git
+    git -C "$sdk" fetch --depth=1 origin "$commit"
+    git -C "$sdk" switch --detach FETCH_HEAD
+fi
+[[ -d "$sdk/.git" && "$(git -C "$sdk" rev-parse HEAD)" == "$commit" ]] || {
+    echo "Use a dedicated Kendryte SDK checkout at $commit." >&2
+    exit 2
+}
+
+panel="$(mktemp)"
+trap 'rm -f -- "$panel"' EXIT
+curl --fail --silent --show-error --location --retry 2 \
+    "https://raw.githubusercontent.com/canmv-k230/mpp/$panel_commit/kernel/connector/src/panels/mipi_aml020t.c" \
+    --output "$panel"
+printf '%s  %s\n' "$panel_sha" "$panel" | sha256sum --check -
+python3 "$repo/boards/aimaix/prepare-sdk.py" "$sdk" "$panel"
+
+cd "$sdk"
+make "$conf"
+make -j"$jobs"
+bash "$repo/scripts/build-app.sh" "$sdk"
+make -j"$jobs"
+images="$sdk/output/$conf/images"
+cd "$images"
+sha256sum sysimage-sdcard.img sysimage-sdcard.img.gz > SHA256SUMS
+printf 'Images: %s\n' "$images"

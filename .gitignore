@@ -1,0 +1,12 @@
+/sdk/
+**/target/
+**/__pycache__/
+*.img
+*.img.gz
+*.img.xz
+*.kmodel
+*.f32
+*.raw
+*.log
+.env
+.env.*

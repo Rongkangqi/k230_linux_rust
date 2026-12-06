@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Create a separate Buildroot and U-Boot configuration for this board."""
+import difflib
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sdk = Path(sys.argv[1]).resolve(strict=True)
+panel_file = Path(sys.argv[2])
+overlay = sdk / "buildroot-overlay"
+board = "k230_canmv_dongshanpi_lpddr4"
+
+panel = panel_file.read_text()
+raw = panel.split("const k_u8 init_cmds[] = {", 1)[1].split("};", 1)[0]
+raw = re.sub(r"//[^\n]*|/\*.*?\*/", "", raw, flags=re.S)
+commands = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})\b", raw))
+sequence = []
+offset = 0
+while offset < len(commands):
+    kind, delay, size = commands[offset:offset+3]
+    if kind not in (0x05, 0x15, 0x39) or not size or offset + 3 + size > len(commands):
+        raise ValueError(f"invalid DCS packet at {offset}")
+    sequence.append(commands[offset:offset+3+size].hex(" "))
+    offset += 3 + size
+if not sequence or sequence[-1] != "05 14 01 29":
+    raise ValueError("unexpected AML020T command sequence")
+
+vendor_notice = panel[:panel.index("#include")].strip()
+packets = "\n".join("\t\t" + command for command in sequence)
+dts = f"""// SPDX-License-Identifier: GPL-2.0 OR MIT
+{vendor_notice}
+
+#include "k230-canmv-dongshanpi.dts"
+
+/ {{
+	model = "DongshanPi K230 LPDDR4 with AML020T";
+	aliases {{
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c3 = &i2c3;
+		i2c4 = &i2c4;
+	}};
+}};
+
+&mmc_sd0 {{ non-removable; }};
+
+&lcd {{
+	panel-dsi-lane = <2>;
+	canaan,lane-rate-mbps = <480>;
+	canaan,esc-clock-mhz = <10>;
+	panel-init-sequence = [
+{packets}
+	];
+	display-timings {{
+		timing-0 {{
+			clock-frequency = <12375000>;
+			hactive = <480>;
+			vactive = <360>;
+			hfront-porch = <80>;
+			hback-porch = <20>;
+			hsync-len = <20>;
+			vfront-porch = <25>;
+			vback-porch = <20>;
+			vsync-len = <8>;
+		}};
+	}};
+}};
+"""
+
+# J1 CAM_RST is routed through an unpopulated R7. PWDN is wired directly.
+# The module supplies its own 24 MHz clock.
+dts += """
+&i2c0 {
+	status = "okay";
+	clock-frequency = <100000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&aimaix_cam_scl &aimaix_cam_sda>;
+};
+
+&mipi0 {
+	status = "okay";
+	id = <0>;
+	reg = <0x0 0x90009800 0x0 0x800>;
+	interrupts = <115 IRQ_TYPE_LEVEL_HIGH>;
+	resets = <&sysctl_reset K230_RESET_CSI0_REG_OFFSET K230_RESET_CSI0_TYPE
+		  K230_RESET_CSI0_DONE_BIT K230_RESET_CSI0_ASSERT_BIT>,
+		 <&sysctl_reset K230_RESET_M0_REG_OFFSET K230_RESET_M0_TYPE
+		  K230_RESET_M0_DONE_BIT K230_RESET_M0_ASSERT_BIT>;
+	/delete-property/ reset-gpios;
+	pinctrl-names = "default";
+	pinctrl-0 = <&aimaix_cam_pwdn>;
+	/* This module responds when the carrier drives GPIO11 high. */
+	powerdown-gpios = <&gpio0_ports 11 GPIO_ACTIVE_LOW>;
+};
+
+&v4l2isp {
+	dev0-sensor-name = "gc2093";
+	dev0-sensor-mode = <0>;
+	dev0-sensor-i2c-bus = <0>;
+	dev0-sensor-mclk-id = <0>;
+	dev0-sensor-use-chip-clk = <0>;
+};
+
+&iomux {
+	aimaix_cam_scl: aimaix-cam-scl {
+		pins = K230_IO48;
+		function = K230_IO48_I2C0_SCL;
+		bias-pull-up;
+		input-enable;
+	};
+	aimaix_cam_sda: aimaix-cam-sda {
+		pins = K230_IO49;
+		function = K230_IO49_I2C0_SDA;
+		bias-pull-up;
+		input-enable;
+	};
+	aimaix_cam_pwdn: aimaix-cam-pwdn {
+		pins = K230_IO11;
+		function = K230_IO11_GPIO11;
+	};
+};
+"""
+
+path = "arch/riscv/boot/dts/canaan/k230-canmv-dongshanpi-lpddr4.dts"
+patch = f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+patch += "".join(difflib.unified_diff([], dts.splitlines(keepends=True),
+                                      "/dev/null", f"b/{path}"))
+(overlay / "linux/0060-dongshanpi-lpddr4-gc2093-aml020t.patch").write_text(patch)
+shutil.copyfile(Path(__file__).with_name("0061-canaan-dsi-panel-clock.patch"),
+                overlay / "linux/0061-canaan-dsi-panel-clock.patch")
+
+sensor_patch = Path(__file__).with_name("0062-vvcam-gc2093-aimaix.patch").resolve()
+if subprocess.run(["git", "apply", "--reverse", "--check", str(sensor_patch)],
+                  cwd=sdk, capture_output=True).returncode:
+    subprocess.run(["git", "apply", str(sensor_patch)], cwd=sdk, check=True)
+
+config = (overlay / "configs/k230_canmv_dongshanpi_defconfig").read_text()
+config = config.replace('canaan/k230-canmv-dongshanpi "',
+                        'canaan/k230-canmv-dongshanpi-lpddr4"')
+config = config.replace('BR2_TARGET_UBOOT_BOARDNAME="k230_canmv_dongshanpi"',
+                        f'BR2_TARGET_UBOOT_BOARDNAME="{board}"')
+config += '\nBR2_TARGET_GENERIC_HOSTNAME="dongshanpi-lpddr4"\n'
+(overlay / f"configs/{board}_defconfig").write_text(config)
+
+uboot = overlay / "boot/uboot/u-boot-2022.10-overlay/configs"
+original = (uboot / "k230_canmv_dongshanpi_defconfig").read_text()
+uboot_config = uboot / f"{board}_defconfig"
+uboot_contents = original + "\nCONFIG_CANMV_DONGSHANPI_LPDDR4_2667=y\n"
+if not uboot_config.exists() or uboot_config.read_text() != uboot_contents:
+    uboot_config.write_text(uboot_contents)

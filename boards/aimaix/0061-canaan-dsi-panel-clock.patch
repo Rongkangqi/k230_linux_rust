@@ -1,0 +1,36 @@
+diff --git a/drivers/gpu/drm/canaan/canaan_dsi.c b/drivers/gpu/drm/canaan/canaan_dsi.c
+--- a/drivers/gpu/drm/canaan/canaan_dsi.c
++++ b/drivers/gpu/drm/canaan/canaan_dsi.c
+@@ -396,8 +396,13 @@
+ 	u32 lane_mbps = dsi->phy_freq / 1000;
+ 	u32 lane_byte_mbps = lane_mbps / 8;
+ 	u32 esc_rate = 20;
+-	u32 esc_div = lane_byte_mbps ? (lane_byte_mbps + esc_rate - 1) / esc_rate : 1;
++	u32 esc_div;
+ 	u32 to_div = lane_byte_mbps ? lane_byte_mbps : 1;
++
++	of_property_read_u32(dsi->device->dev.of_node, "canaan,esc-clock-mhz", &esc_rate);
++	esc_rate = clamp_val(esc_rate, 1, 20);
++	/* The DWC transmitter requires an escape-clock divisor of at least 2. */
++	esc_div = max_t(u32, 2, DIV_ROUND_UP(lane_byte_mbps, esc_rate));
+ 
+ 	/*
+ 	 * TO_CLK_DIVISION is 8-bit.  Above ~2048 Mbps the lane byte clock exceeds
+@@ -482,12 +487,17 @@
+ {
+ 	struct mipi_dsi_device *device = dsi->device;
+ 	u32 val, div, phy_clk_freq, voc_freq, i, m, n = 0, voc;
++	u32 lane_rate;
+ 	u64 cmp, tmp, diff, closest = 100000000;
+ 	void *dis_clk;
+ 
+ 	div = DIV64_U64_ROUND_CLOSEST(594000, clk);
+ 	dsi->clk_freq = 594000 / div;
+ 	phy_clk_freq = dsi->clk_freq * 3 * 8 / device->lanes / 2;
++	/* A burst-mode panel may specify a lane rate independently of PCLK. */
++	if (!of_property_read_u32(device->dev.of_node, "canaan,lane-rate-mbps", &lane_rate) &&
++	    lane_rate >= 80 && lane_rate <= 2500)
++		phy_clk_freq = lane_rate * 500;
+ 	if (phy_clk_freq > 1250000 || phy_clk_freq < 40000)
+ 		return -1;
+ 	else if (phy_clk_freq < 55000)

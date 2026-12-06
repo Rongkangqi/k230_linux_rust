@@ -1,2 +1,26 @@
-# k230_linux_rust
-k230_linux_rust
+# K230 Linux Rust · DongshanPi AIMaix
+
+基于嘉楠 K230 Linux SDK 的 Rust 应用和板级适配，面向 DongshanPi K230 LPDDR4 核心板、AIMaix 底板、GC2093 摄像头和 AML020T 屏幕。已在板上跑通 GC2093 → ISP → AI2D → KPU → Rust YOLOv8n 后处理 → DRM 显示。
+
+## 从哪里开始
+
+| 想做什么 | 入口 |
+| --- | --- |
+| 在 WSL 交叉编译、生成镜像和烧录 | [Rust YOLOv8n 构建及上板教程](docs/rust-yolov8-aimaix.md) |
+| 了解 C908 怎样从复位走到 Linux | [C908、SPL、U-Boot、OpenSBI 和 Linux 启动](docs/boot-c908.md) |
+| 从原理图找到 K230 的 Linux 驱动 | [SoC 控制器与板级接入](docs/controllers.md) · [实际镜像 DTB 节点索引](docs/aimaix-dtb.md) |
+| 从 RISC-V 指令、特权级学到 Rust 驱动 | [RISC-V 与 Rust 控制器实验](docs/riscv-rust.md) |
+| 阅读检测应用、底层封装和板级补丁 | [apps/yolov8](apps/yolov8) · [boards/aimaix](boards/aimaix) |
+
+## 快速验证
+
+安装 Rust 1.88 或更新版本后，可在 WSL 普通主机上运行。
+
+```bash
+cargo test --locked --offline --manifest-path apps/yolov8/Cargo.toml
+cargo test --locked --offline --manifest-path labs/dw-i2c/Cargo.toml
+```
+
+实时应用和黑场初始化用 Rust 实现流程，厂商 C++/C 接口通过小型 C ABI 封装供 Rust 调用。板上的 U-Boot、OpenSBI、Linux 厂商驱动、ISP 服务和 nncase 库由固定的上游 SDK 提供。`labs/gc2093-probe` 用 Rust 调用 Linux I²C 驱动，`labs/dw-i2c` 展示可在主机测试的 Rust 控制器事务代码。
+
+固定上游为 [Kendryte K230 Linux SDK `7db6f7a`](https://github.com/kendryte/k230_linux_sdk/tree/7db6f7aa91dc922550f43fc3063317b25f10714e) 和 [T-Head Linux 6.6.36 `7d4e1f4`](https://github.com/ruyisdk/linux-xuantie-kernel/tree/7d4e1f444f461dbe3833bd99a4640e7b6c2cd529)。脚本按固定版本下载上游源码和 AML020T 面板参考文件。仓库保留移植源代码、板级变更及构建脚本，上游组件的许可和声明见其各自源码。

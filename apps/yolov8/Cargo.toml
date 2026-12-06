@@ -1,0 +1,12 @@
+[package]
+name = "k230-yolov8"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[features]
+board = []
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

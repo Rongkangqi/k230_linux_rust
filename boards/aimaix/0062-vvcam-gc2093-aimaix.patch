@@ -1,0 +1,106 @@
+diff --git a/buildroot-overlay/package/vvcam/src/gc2093.c b/buildroot-overlay/package/vvcam/src/gc2093.c
+--- a/buildroot-overlay/package/vvcam/src/gc2093.c
++++ b/buildroot-overlay/package/vvcam/src/gc2093.c
+@@ -178,40 +178,7 @@
+     return 0;
+ }
+ 
+-static uint8_t gc2093_probe_i2c_addr(uint8_t i2c_bus)
+-{
+-    static const uint8_t gc2093_addrs[] = {0x37, 0x7e};
+-    char i2c_dev[32];
+-    int fd;
+-
+-    snprintf(i2c_dev, sizeof(i2c_dev), "/dev/i2c-%u", i2c_bus);
+-    fd = open(i2c_dev, O_RDWR);
+-    if (fd < 0) {
+-        perror(i2c_dev);
+-        return gc2093_addrs[0];
+-    }
+-
+-    for (size_t i = 0; i < ARRAY_SIZE(gc2093_addrs); i++) {
+-        if (ioctl(fd, I2C_SLAVE_FORCE, gc2093_addrs[i]) != 0) {
+-            continue;
+-        }
+-        struct i2c_smbus_ioctl_data args;
+-        union i2c_smbus_data data;
+-
+-        memset(&args, 0, sizeof(args));
+-        args.read_write = I2C_SMBUS_READ;
+-        args.command = 0;
+-        args.size = I2C_SMBUS_BYTE;
+-        args.data = &data;
+-        if (ioctl(fd, I2C_SMBUS, &args) == 0) {
+-            close(fd);
+-            return gc2093_addrs[i];
+-        }
+-    }
+-
+-    close(fd);
+-    return gc2093_addrs[0];
+-}
++static int gc2093_read_chip_id(struct gc2093_ctx *sensor, uint32_t *chip_id);
+ 
+ static int read_reg(struct gc2093_ctx* ctx, uint16_t addr, uint8_t* value) {
+     struct i2c_msg msg[2];
+@@ -260,7 +227,7 @@
+ 
+     if (sensor->i2c < 0) {
+         if (!sensor->slave_addr) {
+-            sensor->slave_addr = gc2093_probe_i2c_addr(sensor->i2c_bus);
++            return gc2093_read_chip_id(sensor, NULL);
+         }
+         snprintf(i2c_dev, sizeof(i2c_dev), "/dev/i2c-%d", sensor->i2c_bus);
+         sensor->i2c = open(i2c_dev, O_RDWR);
+@@ -269,7 +236,10 @@
+             return -1;
+         }
+         if (ioctl(sensor->i2c, I2C_SLAVE_FORCE, sensor->slave_addr) < 0) {
+-            perror("i2c ctrl 0x36");
++            fprintf(stderr, "gc2093: select i2c-%u addr 0x%02x: %s\n",
++                    sensor->i2c_bus, sensor->slave_addr, strerror(errno));
++            close(sensor->i2c);
++            sensor->i2c = -1;
+             return -1;
+         }
+     }
+@@ -287,7 +257,7 @@
+ 
+ static int gc2093_read_chip_id(struct gc2093_ctx *sensor, uint32_t *chip_id)
+ {
+-    static const uint8_t gc2093_addrs[] = {0x37, 0x7e};
++    static const uint8_t gc2093_addrs[] = {0x7e, 0x37};
+     uint8_t id_h = 0;
+     uint8_t id_l = 0;
+     uint32_t id = 0;
+@@ -314,6 +284,8 @@
+             sensor->i2c_bus, sensor->slave_addr, id, GC2093_CHIP_ID);
+     }
+ 
++    gc2093_close_i2c(sensor);
++    sensor->slave_addr = 0;
+     return -1;
+ }
+ 
+diff --git a/buildroot-overlay/package/vvcam/mipi/vvcam_mipi_driver.c b/buildroot-overlay/package/vvcam/mipi/vvcam_mipi_driver.c
+--- a/buildroot-overlay/package/vvcam/mipi/vvcam_mipi_driver.c
++++ b/buildroot-overlay/package/vvcam/mipi/vvcam_mipi_driver.c
+@@ -326,6 +326,18 @@
+         dev_err(&pdev->dev, "can't get mipi sensor reset\n");
+     }
+ 
++    /* Deassert the optional sensor PWDN before reset or I2C detection. */
++    {
++        struct gpio_desc *pwdn = devm_gpiod_get_optional(&pdev->dev,
++                                                        "powerdown", GPIOD_OUT_LOW);
++
++        if (IS_ERR(pwdn))
++            return dev_err_probe(&pdev->dev, PTR_ERR(pwdn),
++                                 "cannot deassert camera PWDN\n");
++        if (pwdn)
++            usleep_range(5000, 10000);
++    }
++
+     mipi_dev->reset_gpio = devm_gpiod_get(&pdev->dev, "reset", GPIOD_OUT_HIGH);
+     if (IS_ERR(mipi_dev->reset_gpio)) {
+ 		printk("failed to acquire reset gpio\n");

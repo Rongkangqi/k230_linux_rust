@@ -1,0 +1,5 @@
+[package]
+name = "k230-dw-i2c-lab"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
