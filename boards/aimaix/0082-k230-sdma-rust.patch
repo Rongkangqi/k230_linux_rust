@@ -1,0 +1,160 @@
+--- a/drivers/soc/canaan/k230-gdma.c
++++ b/drivers/soc/canaan/k230-gdma.c
+@@ -19,6 +19,8 @@
+ 
+ #include <linux/soc/canaan/k230-gdma.h>
+ 
++#include "k230-sdma-linux.h"
++
+ #define K230_GDMA_LLT_ENTRY_SIZE		24
+ #define K230_GDMA_MAX_LLT_SIZE		(3 * K230_GDMA_LLT_ENTRY_SIZE)
+ #define K230_GDMA_DEFAULT_TIMEOUT_MS	100
+@@ -81,6 +83,8 @@
+ 	void __iomem *base;
+ 	int irq;
+ 	struct completion done;
++	spinlock_t regs_lock;
++	struct k230_sdma *sdma;
+ 	void *llt_cpu;
+ 	dma_addr_t llt_dma;
+ };
+@@ -145,12 +149,11 @@
+ {
+ 	struct k230_gdma_dev *gdma = data;
+ 	int result = k230_gdma_rust_irq(gdma->base);
+-
+-	if (!result)
+-		return IRQ_NONE;
++	irqreturn_t sdma = k230_sdma_interrupt(gdma->sdma);
++
+ 	if (result == 2)
+ 		complete(&gdma->done);
+-	return IRQ_HANDLED;
++	return result ? IRQ_HANDLED : sdma;
+ }
+ 
+ int canaan_gdma_rotate_sync(struct canaan_gdma_frame *src,
+@@ -160,7 +163,7 @@
+ {
+ 	struct k230_gdma_format_desc src_fmt, dst_fmt;
+ 	struct k230_gdma_dev *gdma;
+-	unsigned long timeout;
++	unsigned long timeout, flags;
+ 	int ret;
+ 
+ 	if (!src || !dst)
+@@ -194,7 +197,9 @@
+ 	timeout = wait_for_completion_timeout(&gdma->done,
+ 					      msecs_to_jiffies(timeout_ms));
+ 	if (!timeout) {
++		spin_lock_irqsave(&gdma->regs_lock, flags);
+ 		k230_gdma_rust_abort(gdma->base);
++		spin_unlock_irqrestore(&gdma->regs_lock, flags);
+ 		synchronize_irq(gdma->irq);
+ 		dev_err_ratelimited(gdma->dev, "rotation timed out\n");
+ 		ret = -ETIMEDOUT;
+@@ -217,9 +222,10 @@
+ 
+ 	gdma->dev = &pdev->dev;
+ 	init_completion(&gdma->done);
++	spin_lock_init(&gdma->regs_lock);
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+-	if (!res || resource_size(res) < 0x4c)
++	if (!res || resource_size(res) < 0xf8)
+ 		return -EINVAL;
+ 	gdma->base = devm_ioremap_resource(&pdev->dev, res);
+ 	if (IS_ERR(gdma->base))
+@@ -229,8 +235,7 @@
+ 	if (gdma->irq < 0)
+ 		return gdma->irq;
+ 
+-	ret = devm_request_irq(&pdev->dev, gdma->irq, k230_gdma_irq, 0,
+-			       dev_name(&pdev->dev), gdma);
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -239,18 +244,36 @@
+ 	if (!gdma->llt_cpu)
+ 		return -ENOMEM;
+ 
++	gdma->sdma = k230_sdma_create(gdma->dev, gdma->base, &gdma->regs_lock);
++	if (IS_ERR(gdma->sdma))
++		return PTR_ERR(gdma->sdma);
++
+ 	mutex_lock(&k230_gdma_lock);
+ 	if (k230_gdma_global) {
+ 		mutex_unlock(&k230_gdma_lock);
+ 		return -EBUSY;
+ 	}
+ 	k230_gdma_rust_configure(gdma->base);
++	ret = devm_request_irq(&pdev->dev, gdma->irq, k230_gdma_irq, 0,
++			       dev_name(&pdev->dev), gdma);
++	if (ret)
++		goto shutdown;
++	ret = k230_sdma_register(gdma->sdma);
++	if (ret) {
++		devm_free_irq(&pdev->dev, gdma->irq, gdma);
++		goto shutdown;
++	}
+ 	platform_set_drvdata(pdev, gdma);
+ 	k230_gdma_global = gdma;
+ 	mutex_unlock(&k230_gdma_lock);
+ 	dev_info(&pdev->dev, "K230 Rust GDMA transfer and IRQ active\n");
+ 
+ 	return 0;
++
++shutdown:
++	k230_gdma_rust_shutdown(gdma->base);
++	mutex_unlock(&k230_gdma_lock);
++	return ret;
+ }
+ 
+ static int k230_gdma_remove(struct platform_device *pdev)
+@@ -259,8 +282,9 @@
+ 
+ 	mutex_lock(&k230_gdma_lock);
+ 	k230_gdma_global = NULL;
++	disable_irq(gdma->irq);
++	k230_sdma_unregister(gdma->sdma);
+ 	k230_gdma_rust_shutdown(gdma->base);
+-	synchronize_irq(gdma->irq);
+ 	mutex_unlock(&k230_gdma_lock);
+ 	return 0;
+ }
+--- a/drivers/soc/canaan/Makefile
++++ b/drivers/soc/canaan/Makefile
+@@ -4,8 +4,8 @@
+ obj-$(CONFIG_SOC_K230_PM_DOMAINS)	+= k230-power-domains.o
+ obj-$(CONFIG_SOC_K230_GDMA)	+= k230-gdma-driver.o
+ 
+-k230-gdma-driver-y := k230-gdma.o k230-gdma-rust.o
+-targets += k230-gdma-rust.o
++k230-gdma-driver-y := k230-gdma.o k230-gdma-rust.o k230-sdma-linux.o k230-sdma-rust.o
++targets += k230-gdma-rust.o k230-sdma-rust.o
+ 
+ quiet_cmd_k230_gdma_rust = RUSTC   $@
+       cmd_k230_gdma_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
+@@ -16,3 +16,9 @@
+ 
+ $(obj)/k230-gdma-rust.o: $(src)/k230-gdma-rust.rs $(src)/k230-gdma-rust.lds FORCE
+ 	$(call if_changed,k230_gdma_rust)
++
++quiet_cmd_k230_sdma_rust = RUSTC   $@
++      cmd_k230_sdma_rust = $(subst --crate-name=k230_gdma_rust,--crate-name=k230_sdma_rust,$(cmd_k230_gdma_rust))
++
++$(obj)/k230-sdma-rust.o: $(src)/k230-sdma-rust.rs $(src)/k230-gdma-rust.lds FORCE
++	$(call if_changed,k230_sdma_rust)
+--- a/drivers/soc/canaan/Kconfig
++++ b/drivers/soc/canaan/Kconfig
+@@ -26,6 +26,9 @@
+ 	bool "Canaan Kendryte K230 GDMA controller"
+ 	depends on RISCV && OF && ARCH_CANAAN
+ 	depends on DRM
++	select DMADEVICES
++	select DMA_ENGINE
++	select DMA_VIRTUAL_CHANNELS
+ 	help
+ 	  This enables support for the Canaan Kendryte K230 GDMA
+ 	  rotation engine.

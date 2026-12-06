@@ -233,6 +233,19 @@ pdma_sources = (
 ))
 
 
+shutil.copyfile(Path(__file__).with_name("0082-k230-sdma-rust.patch"),
+                kernel_patches / "0082-k230-sdma-rust.patch")
+sdma_sources = (
+    ("k230-sdma-rust.rs", memory / "sdma.rs"),
+    ("k230-sdma-linux.c", memory / "sdma-linux.c"),
+    ("k230-sdma-linux.h", memory / "sdma-linux.h"),
+)
+(kernel_patches / "0083-k230-sdma-rust-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/soc/canaan/{name}", source.read_text(encoding="utf-8"))
+    for name, source in sdma_sources
+))
+
+
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=sdk, capture_output=True).returncode == 0

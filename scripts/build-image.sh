@@ -87,8 +87,10 @@ if ! grep -Eq '[[:space:]]k230_mmz_rust_sync$' "$sdk/output/$conf/build"/linux-*
     echo "The built kernel lacks Rust MMZ synchronization or GDMA submission. Rebuild it from the prepared patches." >&2
     exit 2
 fi
-if ! grep -Eq '[[:space:]]k230_pdma_rust_irq$' "$sdk/output/$conf/build"/linux-*/System.map; then
-    echo "The built kernel lacks the Rust PDMA path. Rebuild it from the prepared patches." >&2
+if ! grep -Eq '[[:space:]]k230_pdma_rust_irq$' "$sdk/output/$conf/build"/linux-*/System.map ||
+   ! grep -Eq '[[:space:]]k230_sdma_rust_submit$' "$sdk/output/$conf/build"/linux-*/System.map ||
+   ! grep -Eq '[[:space:]]k230_sdma_rust_irq$' "$sdk/output/$conf/build"/linux-*/System.map; then
+    echo "The built kernel lacks the Rust PDMA or SDMA path. Rebuild it from the prepared patches." >&2
     exit 2
 fi
 cd "$images"
