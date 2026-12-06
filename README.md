@@ -15,6 +15,7 @@
 | 验证 Rust 采集队列、DMA 与 VO 翻页 | [采集缓冲和翻页的构建与真机记录](docs/rust-video-buffers.md) |
 | 移植 AI2D 和 KPU 内核完成路径 | [Rust AI2D / GNNE 构建与推理对照](docs/rust-inference-drivers.md) |
 | 移植 MMZ 缓冲和 GDMA 传输 | [Rust MMZ / GDMA 构建与真机验证](docs/rust-mmz-gdma.md) |
+| 移植 PDMA、SDMA 并追踪板级依赖 | [Rust PDMA / SDMA 真机验证](docs/rust-pdma-sdma.md) · [后续适配计划](docs/dma-adaptation-plan.md) |
 | 查各控制器的接入与重构状态 | [控制器目录](https://github.com/Rongkangqi/k230_linux_rust/wiki/09-Controller-Catalog) |
 | 阅读检测应用、底层封装和板级补丁 | [apps/yolov8](apps/yolov8) · [boards/aimaix](boards/aimaix) |
 

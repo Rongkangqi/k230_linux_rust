@@ -3,7 +3,9 @@
 set -eu
 
 params=/sys/module/dmatest/parameters
-iterations=16
+iterations=${1:-16}
+case "$iterations" in ''|*[!0-9]*) exit 2 ;; esac
+[ "$iterations" -gt 0 ]
 
 irq_count() {
     awk '/SiFive PLIC 140 .*gdma/ {print $2}' /proc/interrupts
