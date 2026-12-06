@@ -1,0 +1,462 @@
+--- a/drivers/soc/canaan/k230-gdma.c
++++ b/drivers/soc/canaan/k230-gdma.c
+@@ -15,20 +15,13 @@
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ 
+-#include <drm/drm_blend.h>
+ #include <drm/drm_fourcc.h>
+ 
+ #include <linux/soc/canaan/k230-gdma.h>
+-#include <linux/soc/canaan/k230-dma-addr.h>
+-
+-#define K230_GDMA_DONE_INT			BIT(18)
+-#define K230_GDMA_INT_MASK			GENMASK(18, 16)
+-#define K230_GDMA_CH_EN				BIT(4)
++
+ #define K230_GDMA_LLT_ENTRY_SIZE		24
+-#define K230_GDMA_MAX_LLT_SIZE			(3 * K230_GDMA_LLT_ENTRY_SIZE)
+-#define K230_GDMA_DEFAULT_TIMEOUT_MS		100
+-#define K230_GDMA_DMA_CFG			((7 << 8) | 0xff)
+-#define K230_GDMA_DMA_WEIGHT			0x444210
++#define K230_GDMA_MAX_LLT_SIZE		(3 * K230_GDMA_LLT_ENTRY_SIZE)
++#define K230_GDMA_DEFAULT_TIMEOUT_MS	100
+ 
+ enum k230_gdma_pixel_bits {
+ 	K230_GDMA_BIT_8 = 0,
+@@ -48,148 +41,53 @@
+ 	struct k230_gdma_plane_info plane[3];
+ };
+ 
+-struct k230_gdma_llt {
+-	u32 rotation_mode:2;
+-	u32 x_mirror:1;
+-	u32 y_mirror:1;
+-	u32 reserved0:4;
+-	u32 pixel_width:2;
+-	u32 reserved1:6;
+-	u32 channel:3;
+-	u32 reserved2:10;
+-	u32 pause:1;
+-	u32 node_intr:1;
+-	u32 reserved3:1;
+-	u32 src_addr;
+-	u32 width:16;
+-	u32 height:16;
+-	u32 src_stride:16;
+-	u32 dst_stride:16;
+-	u32 dst_addr;
+-	u32 next_llt_addr;
+-} __packed;
+-static_assert(sizeof(struct k230_gdma_llt) == K230_GDMA_LLT_ENTRY_SIZE);
+-
+-struct k230_gdma_regs {
+-	u32 dma_ch_en;
+-	u32 dma_int_mask;
+-	u32 dma_int_stat;
+-	u32 dma_cfg;
+-	u32 gdma_ctrl;
+-	u32 dma_gdmalli_base;
+-	u32 gdma_ch_cnt[8];
+-	u32 gdma_current_llt;
+-	u32 gdma_current_size;
+-	u32 gdma_current_saddr;
+-	u32 gdma_current_daddr;
+-	u32 dma_weight;
+-	u32 reserved0;
+-};
++/* Layout shared with k230-gdma-rust.rs on RV64. */
++static_assert(sizeof(struct canaan_gdma_frame) == 48);
++static_assert(sizeof(struct k230_gdma_format_desc) == 20);
++
++extern int k230_gdma_rust_prepare(void *llt, u64 dma,
++				 const struct canaan_gdma_frame *src,
++				 const struct canaan_gdma_frame *dst,
++				 const struct k230_gdma_format_desc *src_fmt,
++				 const struct k230_gdma_format_desc *dst_fmt,
++				 u32 rotation);
++extern void k230_gdma_rust_configure(void __iomem *base);
++extern void k230_gdma_rust_submit(void __iomem *base, u32 dma);
++extern int k230_gdma_rust_irq(void __iomem *base);
++extern void k230_gdma_rust_abort(void __iomem *base);
++extern void k230_gdma_rust_shutdown(void __iomem *base);
++
++u32 k230_gdma_read32(void __iomem *base, u32 offset);
++void k230_gdma_write32(void __iomem *base, u32 offset, u32 val);
++void k230_gdma_dma_publish(void);
++
++u32 k230_gdma_read32(void __iomem *base, u32 offset)
++{
++	return readl(base + offset);
++}
++
++void k230_gdma_write32(void __iomem *base, u32 offset, u32 val)
++{
++	writel(val, base + offset);
++}
++
++void k230_gdma_dma_publish(void)
++{
++	dma_wmb();
++}
+ 
+ struct k230_gdma_dev {
+ 	struct device *dev;
+ 	void __iomem *base;
+ 	int irq;
+-	struct mutex lock;
+ 	struct completion done;
+ 	void *llt_cpu;
+ 	dma_addr_t llt_dma;
+ };
+ 
++/* Serializes an entire job with probe, remove and subsequent calls. */
++static DEFINE_MUTEX(k230_gdma_lock);
+ static struct k230_gdma_dev *k230_gdma_global;
+-
+-static void k230_gdma_clear_irqs(struct k230_gdma_dev *gdma)
+-{
+-	writel(0xffffffff, gdma->base + offsetof(struct k230_gdma_regs, dma_int_stat));
+-}
+-
+-static void k230_gdma_enable(struct k230_gdma_dev *gdma, bool enable)
+-{
+-	u32 val;
+-
+-	val = readl(gdma->base + offsetof(struct k230_gdma_regs, dma_ch_en));
+-	if (enable)
+-		val |= K230_GDMA_CH_EN;
+-	else
+-		val &= ~K230_GDMA_CH_EN;
+-
+-	writel(val, gdma->base + offsetof(struct k230_gdma_regs, dma_ch_en));
+-}
+-
+-static void k230_gdma_abort(struct k230_gdma_dev *gdma)
+-{
+-	k230_gdma_enable(gdma, false);
+-	k230_gdma_clear_irqs(gdma);
+-	k230_gdma_enable(gdma, true);
+-}
+-
+-static int k230_gdma_rotation_to_hw(unsigned int rotation)
+-{
+-	switch (rotation & DRM_MODE_ROTATE_MASK) {
+-	case DRM_MODE_ROTATE_0:
+-		return 0;
+-	case DRM_MODE_ROTATE_90:
+-		return 1;
+-	case DRM_MODE_ROTATE_180:
+-		return 2;
+-	case DRM_MODE_ROTATE_270:
+-		return 3;
+-	default:
+-		return -EINVAL;
+-	}
+-}
+-
+-static bool k230_gdma_rotation_valid(unsigned int rotation)
+-{
+-	unsigned int rotate = rotation & DRM_MODE_ROTATE_MASK;
+-
+-	if (!rotate || (rotate & (rotate - 1)))
+-		return false;
+-
+-	return !(rotation & ~(DRM_MODE_ROTATE_MASK | DRM_MODE_REFLECT_MASK));
+-}
+-
+-static bool k230_gdma_addr_valid(dma_addr_t addr, size_t size)
+-{
+-	return k230_dma_addr_in_ddr(addr, size);
+-}
+-
+-static int k230_gdma_validate_frame(const struct canaan_gdma_frame *frame,
+-				    const struct k230_gdma_format_desc *desc)
+-{
+-	int i;
+-
+-	if (!frame->width || !frame->height ||
+-	    frame->width > U16_MAX || frame->height > U16_MAX)
+-		return -EINVAL;
+-
+-	for (i = 0; i < desc->plane_count; i++) {
+-		size_t plane_size;
+-
+-		if (!frame->pitch[i] || frame->pitch[i] > U16_MAX)
+-			return -EINVAL;
+-
+-		plane_size = (size_t)frame->pitch[i] * desc->plane[i].height;
+-		if (!k230_gdma_addr_valid(frame->addr[i], plane_size))
+-			return -ERANGE;
+-	}
+-
+-	return 0;
+-}
+-
+-static int k230_gdma_validate_dst_size(const struct canaan_gdma_frame *src,
+-				       const struct canaan_gdma_frame *dst,
+-				       unsigned int rotation)
+-{
+-	bool rotate_90_270 = drm_rotation_90_or_270(rotation);
+-	u32 expected_width = rotate_90_270 ? src->height : src->width;
+-	u32 expected_height = rotate_90_270 ? src->width : src->height;
+-
+-	if (dst->width != expected_width || dst->height != expected_height)
+-		return -EINVAL;
+-
+-	return 0;
+-}
+ 
+ static int k230_gdma_build_format_desc(const struct canaan_gdma_frame *frame,
+ 				       struct k230_gdma_format_desc *desc)
+@@ -243,73 +141,15 @@
+ 	return 0;
+ }
+ 
+-static int k230_gdma_build_llt(struct k230_gdma_dev *gdma,
+-			       const struct canaan_gdma_frame *src,
+-			       const struct canaan_gdma_frame *dst,
+-			       unsigned int rotation)
+-{
+-	struct k230_gdma_format_desc desc;
+-	struct k230_gdma_llt *llt = gdma->llt_cpu;
+-	int rotate_hw;
+-	int ret;
+-	int i;
+-
+-	if (!k230_gdma_rotation_valid(rotation))
+-		return -EINVAL;
+-
+-	rotate_hw = k230_gdma_rotation_to_hw(rotation);
+-
+-	ret = k230_gdma_build_format_desc(src, &desc);
+-	if (ret)
+-		return ret;
+-
+-	ret = k230_gdma_validate_frame(src, &desc);
+-	if (ret)
+-		return ret;
+-
+-	ret = k230_gdma_validate_frame(dst, &desc);
+-	if (ret)
+-		return ret;
+-
+-	ret = k230_gdma_validate_dst_size(src, dst, rotation);
+-	if (ret)
+-		return ret;
+-
+-	memset(llt, 0, K230_GDMA_MAX_LLT_SIZE);
+-
+-	for (i = 0; i < desc.plane_count; i++) {
+-		llt[i].rotation_mode = rotate_hw;
+-		llt[i].x_mirror = !!(rotation & DRM_MODE_REFLECT_X);
+-		llt[i].y_mirror = !!(rotation & DRM_MODE_REFLECT_Y);
+-		llt[i].pixel_width = desc.plane[i].pixel_bits;
+-		llt[i].channel = 0;
+-		llt[i].node_intr = (i == desc.plane_count - 1);
+-		llt[i].src_addr = lower_32_bits(src->addr[i]);
+-		llt[i].width = desc.plane[i].width;
+-		llt[i].height = desc.plane[i].height;
+-		llt[i].src_stride = src->pitch[i];
+-		llt[i].dst_stride = dst->pitch[i];
+-		llt[i].dst_addr = lower_32_bits(dst->addr[i]);
+-		if (i != desc.plane_count - 1)
+-			llt[i].next_llt_addr = lower_32_bits(gdma->llt_dma +
+-							       (i + 1) * K230_GDMA_LLT_ENTRY_SIZE);
+-	}
+-
+-	return 0;
+-}
+-
+ static irqreturn_t k230_gdma_irq(int irq, void *data)
+ {
+ 	struct k230_gdma_dev *gdma = data;
+-	u32 stat;
+-
+-	stat = readl(gdma->base + offsetof(struct k230_gdma_regs, dma_int_stat));
+-	if (!(stat & K230_GDMA_DONE_INT))
++	int result = k230_gdma_rust_irq(gdma->base);
++
++	if (!result)
+ 		return IRQ_NONE;
+-
+-	writel(stat, gdma->base + offsetof(struct k230_gdma_regs, dma_int_stat));
+-	complete(&gdma->done);
+-
++	if (result == 2)
++		complete(&gdma->done);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -318,48 +158,49 @@
+ 			    unsigned int rotation,
+ 			    unsigned int timeout_ms)
+ {
+-	struct k230_gdma_dev *gdma = k230_gdma_global;
++	struct k230_gdma_format_desc src_fmt, dst_fmt;
++	struct k230_gdma_dev *gdma;
+ 	unsigned long timeout;
+ 	int ret;
+-	u32 val;
+-
+-	if (!gdma || !src || !dst)
++
++	if (!src || !dst)
+ 		return -ENODEV;
+-
+ 	if (src->fourcc != dst->fourcc)
+ 		return -EINVAL;
++
++	mutex_lock(&k230_gdma_lock);
++	gdma = k230_gdma_global;
++	if (!gdma) {
++		ret = -ENODEV;
++		goto out_unlock;
++	}
++
++	ret = k230_gdma_build_format_desc(src, &src_fmt);
++	if (ret)
++		goto out_unlock;
++	ret = k230_gdma_build_format_desc(dst, &dst_fmt);
++	if (ret)
++		goto out_unlock;
++	ret = k230_gdma_rust_prepare(gdma->llt_cpu, gdma->llt_dma,
++				     src, dst, &src_fmt, &dst_fmt, rotation);
++	if (ret)
++		goto out_unlock;
+ 
+ 	if (!timeout_ms)
+ 		timeout_ms = K230_GDMA_DEFAULT_TIMEOUT_MS;
+-
+-	mutex_lock(&gdma->lock);
+-
+ 	reinit_completion(&gdma->done);
+-
+-	ret = k230_gdma_build_llt(gdma, src, dst, rotation);
+-	if (ret)
+-		goto out_unlock;
+-
+-	k230_gdma_clear_irqs(gdma);
+-	writel(lower_32_bits(gdma->llt_dma),
+-	       gdma->base + offsetof(struct k230_gdma_regs, dma_gdmalli_base));
+-	writel(0x1, gdma->base + offsetof(struct k230_gdma_regs, gdma_ctrl));
++	k230_gdma_rust_submit(gdma->base, lower_32_bits(gdma->llt_dma));
+ 
+ 	timeout = wait_for_completion_timeout(&gdma->done,
+ 					      msecs_to_jiffies(timeout_ms));
+ 	if (!timeout) {
+-		k230_gdma_abort(gdma);
++		k230_gdma_rust_abort(gdma->base);
++		synchronize_irq(gdma->irq);
+ 		dev_err_ratelimited(gdma->dev, "rotation timed out\n");
+ 		ret = -ETIMEDOUT;
+-		goto out_unlock;
+-	}
+-
+-	val = readl(gdma->base + offsetof(struct k230_gdma_regs, dma_int_stat));
+-	writel(val, gdma->base + offsetof(struct k230_gdma_regs, dma_int_stat));
+-	ret = 0;
+-
++	}
+ out_unlock:
+-	mutex_unlock(&gdma->lock);
++	mutex_unlock(&k230_gdma_lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL_GPL(canaan_gdma_rotate_sync);
+@@ -368,7 +209,6 @@
+ {
+ 	struct k230_gdma_dev *gdma;
+ 	struct resource *res;
+-	u32 val;
+ 	int ret;
+ 
+ 	gdma = devm_kzalloc(&pdev->dev, sizeof(*gdma), GFP_KERNEL);
+@@ -376,10 +216,11 @@
+ 		return -ENOMEM;
+ 
+ 	gdma->dev = &pdev->dev;
+-	mutex_init(&gdma->lock);
+ 	init_completion(&gdma->done);
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || resource_size(res) < 0x4c)
++		return -EINVAL;
+ 	gdma->base = devm_ioremap_resource(&pdev->dev, res);
+ 	if (IS_ERR(gdma->base))
+ 		return PTR_ERR(gdma->base);
+@@ -398,21 +239,16 @@
+ 	if (!gdma->llt_cpu)
+ 		return -ENOMEM;
+ 
+-	k230_gdma_clear_irqs(gdma);
+-	writel(0xffffffff, gdma->base + offsetof(struct k230_gdma_regs, dma_int_mask));
+-
+-	k230_gdma_enable(gdma, true);
+-
+-	val = readl(gdma->base + offsetof(struct k230_gdma_regs, dma_int_mask));
+-	writel(val & ~K230_GDMA_INT_MASK,
+-	       gdma->base + offsetof(struct k230_gdma_regs, dma_int_mask));
+-
+-	writel(K230_GDMA_DMA_CFG, gdma->base + offsetof(struct k230_gdma_regs, dma_cfg));
+-	writel(K230_GDMA_DMA_WEIGHT,
+-	       gdma->base + offsetof(struct k230_gdma_regs, dma_weight));
+-
++	mutex_lock(&k230_gdma_lock);
++	if (k230_gdma_global) {
++		mutex_unlock(&k230_gdma_lock);
++		return -EBUSY;
++	}
++	k230_gdma_rust_configure(gdma->base);
+ 	platform_set_drvdata(pdev, gdma);
+ 	k230_gdma_global = gdma;
++	mutex_unlock(&k230_gdma_lock);
++	dev_info(&pdev->dev, "K230 Rust GDMA transfer and IRQ active\n");
+ 
+ 	return 0;
+ }
+@@ -420,17 +256,12 @@
+ static int k230_gdma_remove(struct platform_device *pdev)
+ {
+ 	struct k230_gdma_dev *gdma = platform_get_drvdata(pdev);
+-	u32 val;
+-
+-	val = readl(gdma->base + offsetof(struct k230_gdma_regs, dma_int_mask));
+-	writel(val | K230_GDMA_INT_MASK,
+-	       gdma->base + offsetof(struct k230_gdma_regs, dma_int_mask));
+-
+-	k230_gdma_enable(gdma, false);
+-
+-	if (k230_gdma_global == gdma)
+-		k230_gdma_global = NULL;
+-
++
++	mutex_lock(&k230_gdma_lock);
++	k230_gdma_global = NULL;
++	k230_gdma_rust_shutdown(gdma->base);
++	synchronize_irq(gdma->irq);
++	mutex_unlock(&k230_gdma_lock);
+ 	return 0;
+ }
+ 
+--- a/drivers/soc/canaan/Makefile
++++ b/drivers/soc/canaan/Makefile
+@@ -2,4 +2,17 @@
+ 
+ obj-$(CONFIG_SOC_K210_SYSCTL)	+= k210-sysctl.o
+ obj-$(CONFIG_SOC_K230_PM_DOMAINS)	+= k230-power-domains.o
+-obj-$(CONFIG_SOC_K230_GDMA)	+= k230-gdma.o
++obj-$(CONFIG_SOC_K230_GDMA)	+= k230-gdma-driver.o
++
++k230-gdma-driver-y := k230-gdma.o k230-gdma-rust.o
++targets += k230-gdma-rust.o
++
++quiet_cmd_k230_gdma_rust = RUSTC   $@
++      cmd_k230_gdma_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_gdma_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-gdma-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-gdma-rust.o: $(src)/k230-gdma-rust.rs $(src)/k230-gdma-rust.lds FORCE
++	$(call if_changed,k230_gdma_rust)

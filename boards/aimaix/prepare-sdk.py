@@ -209,6 +209,16 @@ mmz_sources = (
     new_kernel_file(f"drivers/misc/canaan/mmz/{name}", source.read_text(encoding="utf-8"))
     for name, source in mmz_sources
 ))
+shutil.copyfile(Path(__file__).with_name("0078-k230-gdma-rust.patch"),
+                kernel_patches / "0078-k230-gdma-rust.patch")
+gdma_sources = (
+    ("k230-gdma-rust.rs", memory / "gdma.rs"),
+    ("k230-gdma-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0079-k230-gdma-rust-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/soc/canaan/{name}", source.read_text(encoding="utf-8"))
+    for name, source in gdma_sources
+))
 
 
 def patch_applied(patch):
