@@ -40,12 +40,18 @@ fi
     exit 2
 }
 
-panel="$(mktemp)"
-trap 'rm -f -- "$panel"' EXIT
-curl --fail --silent --show-error --location --retry 2 \
-    "https://raw.githubusercontent.com/canmv-k230/mpp/$panel_commit/kernel/connector/src/panels/mipi_aml020t.c" \
-    --output "$panel"
-printf '%s  %s\n' "$panel_sha" "$panel" | sha256sum --check -
+mkdir -p "$sdk/dl"
+panel="$sdk/dl/mipi_aml020t-$panel_commit.c"
+if ! printf '%s  %s\n' "$panel_sha" "$panel" | sha256sum --check --status -; then
+    download="$(mktemp "$panel.XXXXXX")"
+    trap 'rm -f -- "$download"' EXIT
+    curl --fail --silent --show-error --location --connect-timeout 10 --max-time 45 --retry 2 \
+        "https://raw.githubusercontent.com/canmv-k230/mpp/$panel_commit/kernel/connector/src/panels/mipi_aml020t.c" \
+        --output "$download"
+    printf '%s  %s\n' "$panel_sha" "$download" | sha256sum --check -
+    mv -- "$download" "$panel"
+    trap - EXIT
+fi
 python3 "$repo/boards/aimaix/prepare-sdk.py" "$sdk" "$panel"
 
 cd "$sdk"
