@@ -98,6 +98,12 @@ if ! grep -Eq '[[:space:]]k230_i2s_rust_trigger$' "$sdk/output/$conf/build"/linu
     echo "The built kernel lacks the Rust K230 I2S or codec path. Rebuild it from the prepared patches." >&2
     exit 2
 fi
+if ! grep -Eq '[[:space:]]k230_pdm_rust_configure$' "$sdk/output/$conf/build"/linux-*/System.map ||
+   ! grep -Eq '[[:space:]]k230_pdm_rust_word$' "$sdk/output/$conf/build"/linux-*/System.map ||
+   ! grep -Eq '[[:space:]]k230_adc_rust_sample$' "$sdk/output/$conf/build"/linux-*/System.map; then
+    echo "The built kernel lacks the Rust K230 PDM or SARADC path. Rebuild it from the prepared patches." >&2
+    exit 2
+fi
 cd "$images"
 sha256sum sysimage-sdcard.img sysimage-sdcard.img.gz > SHA256SUMS
 printf 'Images: %s\n' "$images"

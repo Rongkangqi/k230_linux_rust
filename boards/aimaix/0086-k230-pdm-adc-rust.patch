@@ -1,0 +1,701 @@
+--- a/sound/soc/canaan/canaan_k230_audio.c
++++ b/sound/soc/canaan/canaan_k230_audio.c
+@@ -150,59 +150,36 @@
+  * clears its FIFO; any other value starts it. Everything else is programmed the
+  * same way either time, so a stop/start pair does not need a full reconfigure.
+  */
++static_assert(offsetof(struct audio_in_reg_s, audio_in_pdm_conf_0) == 0x000);
++static_assert(offsetof(struct audio_in_reg_s, audio_in_pdm_conf_1) == 0x004);
++static_assert(offsetof(struct audio_in_reg_s, audio_in_pdm_ch_conf) == 0x0bc);
++static_assert(offsetof(struct audio_in_reg_s, audio_in_agc_para_4) == 0x21c);
++static_assert(offsetof(struct audio_in_reg_s, audio_in_pdm_clk_spike) == 0x240);
++static_assert(offsetof(struct audio_in_reg_s, audio_in_pdm_ch_spike) == 0x244);
++static_assert(offsetof(struct audio_in_reg_s, audio_in_pdm_bypass) == 0x248);
++
++extern void k230_pdm_rust_configure(void __iomem *base, u32 oversample, u32 count,
++				   u32 edge, u32 align, u32 threshold);
++u32 k230_pdm_hw_read32(void __iomem *base, u32 offset);
++void k230_pdm_hw_write32(void __iomem *base, u32 offset, u32 value);
++
++u32 k230_pdm_hw_read32(void __iomem *base, u32 offset)
++{
++	return readl(base + offset);
++}
++
++void k230_pdm_hw_write32(void __iomem *base, u32 offset, u32 value)
++{
++	writel(value, base + offset);
++}
++
+ void audio_pdm_in_init(unsigned int oversample, unsigned int chl_num,
+ 		       unsigned int edge, unsigned int align,
+ 		       unsigned int fifo_th)
+ {
+-	volatile struct audio_in_reg_s *audio_in_reg = sai.base;
+-
+-	if (!audio_in_reg)
+-		return;
+-
+-	audio_in_reg->audio_in_agc_para_4.agc_bypass = AUDIO_ENABLE;
+-
+-	audio_in_reg->audio_in_pdm_ch_conf.pdm_chl_num = chl_num;
+-	audio_in_reg->audio_in_pdm_ch_conf.pdm_pn_sel = edge;
+-
+-	/* Spike suppression off: no board has needed it so far. */
+-	audio_in_reg->audio_in_pdm_clk_spike.pdmin_clk_spike_cnt = 0;
+-	audio_in_reg->audio_in_pdm_clk_spike.pdmin_clk_spike_th = 0;
+-	audio_in_reg->audio_in_pdm_ch_spike.pdmin_ch0_spike_cnt = 0;
+-	audio_in_reg->audio_in_pdm_ch_spike.pdmin_ch0_spike_th = 0;
+-
+-	/*
+-	 * The decimation chain depends on how many PDM clocks make up one
+-	 * sample: 32x runs the CIC alone, 64x adds the half-band filter, and
+-	 * 128x additionally switches the CIC from 16th to 32nd order.
+-	 */
+-	switch (oversample) {
+-	case AUDIO_PDM_OVERSAMPLE_32:
+-		audio_in_reg->audio_in_pdm_conf_1.ord_select = AUDIO_IN_PDM_CIC16;
+-		audio_in_reg->audio_in_pdm_bypass.hbf_dsmpl_fir_bypass = 1;
+-		break;
+-	case AUDIO_PDM_OVERSAMPLE_128:
+-		audio_in_reg->audio_in_pdm_conf_1.ord_select = AUDIO_IN_PDM_CIC32;
+-		audio_in_reg->audio_in_pdm_conf_0.hbf_enable = 1;
+-		break;
+-	case AUDIO_PDM_OVERSAMPLE_64:
+-	default:
+-		audio_in_reg->audio_in_pdm_conf_1.ord_select = AUDIO_IN_PDM_CIC16;
+-		audio_in_reg->audio_in_pdm_conf_0.hbf_enable = 1;
+-		break;
+-	}
+-
+-	audio_in_reg->audio_in_pdm_conf_0.pdm_in_endian = align;
+-	audio_in_reg->audio_in_pdm_conf_0.pdm_dma_fifo_th = fifo_th;
+-
+-	if (chl_num == 0) {
+-		audio_in_reg->audio_in_pdm_conf_0.mpf_enable = 0;
+-		audio_in_reg->audio_in_pdm_conf_0.pdm_enable = 0;
+-		audio_in_reg->audio_in_pdm_conf_0.pdm_fifo_clear = 1;
+-	} else {
+-		audio_in_reg->audio_in_pdm_conf_0.mpf_enable = 1;
+-		audio_in_reg->audio_in_pdm_conf_0.pdm_enable = 1;
+-		audio_in_reg->audio_in_pdm_conf_0.pdm_fifo_clear = 0;
+-	}
++	if (sai.base)
++		k230_pdm_rust_configure((void __iomem *)sai.base, oversample,
++					chl_num, edge, align, fifo_th);
+ }
+ EXPORT_SYMBOL_GPL(audio_pdm_in_init);
+ 
+--- a/sound/soc/canaan/canaan_k230_pdm.c
++++ b/sound/soc/canaan/canaan_k230_pdm.c
+@@ -72,6 +72,17 @@
+ #define K230_PDM_TAG_SHIFT_RIGHT	24
+ #define K230_PDM_TAG_SHIFT_LEFT		28
+ 
++struct k230_pdm_framer {
++	u32 samples[K230_PDM_MAX_CHANNELS];
++	u32 next;
++	u32 hunting;
++	unsigned long desyncs;
++};
++
++extern bool k230_pdm_rust_word(struct k230_pdm_framer *framer, u32 word,
++			      u32 channels, u32 tag_shift, void *dst, u32 width);
++extern u32 k230_pdm_rust_clock(u32 rate, u32 oversample);
++
+ struct k230_pdm {
+ 	struct device *dev;
+ 	struct clk *clk;
+@@ -112,11 +123,7 @@
+ 	unsigned int period_frames;
+ 	unsigned int period_acc;
+ 
+-	/* Frame reassembly state; see k230_pdm_convert(). */
+-	unsigned int expect;
+-	bool hunting;
+-	u32 accum[K230_PDM_MAX_CHANNELS];
+-	unsigned long desyncs;
++	struct k230_pdm_framer framer;
+ 
+ 	bool running;
+ 
+@@ -170,120 +177,27 @@
+ /* ------------------------------------------------------------------ */
+ 
+ /*
+- * Turn one raw word into one sample of the requested format. The PCM payload is
+- * 24 bits of two's complement; where it sits in the word depends on alignment,
+- * which k230_pdm_prepare() has already folded into tag_shift.
+- */
+-static u32 k230_pdm_sample(struct k230_pdm *pdm, u32 raw)
+-{
+-	u32 pcm24;
+-
+-	if (pdm->tag_shift == K230_PDM_TAG_SHIFT_RIGHT)
+-		pcm24 = raw & GENMASK(23, 0);
+-	else
+-		pcm24 = (raw >> 4) & GENMASK(23, 0);
+-
+-	switch (pdm->format) {
+-	case SNDRV_PCM_FORMAT_S32_LE:
+-		return pcm24 << 8;
+-	case SNDRV_PCM_FORMAT_S24_LE:
+-		/* 24 bits in the low three bytes of a 32-bit container. */
+-		return pcm24;
+-	case SNDRV_PCM_FORMAT_S16_LE:
+-	default:
+-		return pcm24 >> 8;
+-	}
+-}
+-
+-static void k230_pdm_store_frame(struct k230_pdm *pdm)
++ * Each FIFO word carries a channel tag. Rust reassembles the frame and writes
++ * PCM. C publishes complete periods to ALSA and wraps the two ring positions.
++ */
++static unsigned int k230_pdm_convert(struct k230_pdm *pdm)
+ {
+ 	struct snd_pcm_runtime *runtime = pdm->substream->runtime;
+-	unsigned int i, nch = pdm->channels;
+-	void *dst = runtime->dma_area +
+-		    frames_to_bytes(runtime, pdm->alsa_pos);
+-
+-	if (pdm->format == SNDRV_PCM_FORMAT_S16_LE) {
+-		u16 *p = dst;
+-
+-		for (i = 0; i < nch; i++)
+-			p[i] = k230_pdm_sample(pdm, pdm->accum[i]);
+-	} else {
+-		u32 *p = dst;
+-
+-		for (i = 0; i < nch; i++)
+-			p[i] = k230_pdm_sample(pdm, pdm->accum[i]);
+-	}
+-
+-	if (++pdm->alsa_pos >= pdm->buffer_frames)
+-		pdm->alsa_pos = 0;
+-}
+-
+-/*
+- * Convert one period out of the bounce buffer.
+- *
+- * Every word says which channel it belongs to, so rather than assuming the
+- * period starts on a frame boundary - it does not, the first DMA burst after a
+- * FIFO clear can begin on any channel - the frame is reassembled from the tags.
+- * The cost is one shift and one compare per sample; the gain is that a stream
+- * that briefly loses step recovers by itself at the next channel 0 instead of
+- * swapping channels for the rest of the recording.
+- *
+- * Returns the number of complete periods written to the ALSA buffer, which is
+- * one in the steady state and can be zero on the very first callback, where up
+- * to nch-1 samples get dropped to find the first frame boundary.
+- */
+-static unsigned int k230_pdm_convert(struct k230_pdm *pdm)
+-{
+ 	const u32 *src = (const u32 *)pdm->raw + pdm->raw_pos_words;
++	unsigned int width = snd_pcm_format_width(pdm->format);
+ 	unsigned int n = pdm->raw_period_words;
+-	unsigned int nch = pdm->channels;
+ 	unsigned int elapsed = 0;
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < n; i++) {
+-		u32 word = src[i];
+-		unsigned int ch = (word >> pdm->tag_shift) & 0xf;
+-
+-		if (ch >= nch) {
+-			/*
+-			 * The tag names a channel we did not enable, so the
+-			 * word is not one of ours - a stray FIFO entry from
+-			 * before the last clear, or a glitch on the data line.
+-			 * Throw it away and look for the start of a frame.
+-			 */
+-			if (!pdm->hunting) {
+-				pdm->desyncs++;
+-				pdm->hunting = true;
+-			}
+-			pdm->expect = 0;
++		void *dst = runtime->dma_area + frames_to_bytes(runtime, pdm->alsa_pos);
++
++		if (!k230_pdm_rust_word(&pdm->framer, src[i], pdm->channels,
++				       pdm->tag_shift, dst, width))
+ 			continue;
+-		}
+-
+-		if (ch != pdm->expect) {
+-			/*
+-			 * Out of step. Channel 0 starts a new frame, so we can
+-			 * pick up again immediately; anything else means we are
+-			 * mid-frame and have to wait for the next channel 0.
+-			 */
+-			if (!pdm->hunting)
+-				pdm->desyncs++;
+-			if (ch != 0) {
+-				pdm->hunting = true;
+-				pdm->expect = 0;
+-				continue;
+-			}
+-		}
+-
+-		pdm->hunting = false;
+-		pdm->accum[ch] = word;
+-		pdm->expect = ch + 1;
+-
+-		if (pdm->expect < nch)
+-			continue;
+-
+-		pdm->expect = 0;
+-		k230_pdm_store_frame(pdm);
+-
++
++		if (++pdm->alsa_pos >= pdm->buffer_frames)
++			pdm->alsa_pos = 0;
+ 		if (++pdm->period_acc >= pdm->period_frames) {
+ 			pdm->period_acc = 0;
+ 			elapsed++;
+@@ -309,6 +223,7 @@
+ 	if (!READ_ONCE(pdm->running))
+ 		return;
+ 
++	dma_rmb();
+ 	elapsed = k230_pdm_convert(pdm);
+ 
+ 	while (elapsed--)
+@@ -432,8 +347,9 @@
+ 	 * Most PDM microphones want somewhere between 1 and 3.5MHz, which is
+ 	 * why the factor is a board property rather than a fixed 64.
+ 	 */
+-	rate = (unsigned long)params_rate(params) *
+-	       k230_pdm_oversample_factor(pdm);
++	rate = k230_pdm_rust_clock(params_rate(params), pdm->oversample);
++	if (!rate)
++		return -EINVAL;
+ 
+ 	ret = clk_set_rate(pdm->clk, rate);
+ 	if (ret) {
+@@ -516,9 +432,7 @@
+ 	pdm->raw_pos_words = 0;
+ 	pdm->alsa_pos = 0;
+ 	pdm->period_acc = 0;
+-	pdm->expect = 0;
+-	pdm->hunting = true;
+-	pdm->desyncs = 0;
++	pdm->framer = (struct k230_pdm_framer){ .hunting = 1 };
+ 
+ 	/*
+ 	 * Start the receiver here rather than in trigger(), so that it is
+@@ -555,6 +469,7 @@
+ {
+ 	struct k230_pdm *pdm = k230_pdm_from_substream(substream);
+ 	struct dma_async_tx_descriptor *desc;
++	dma_cookie_t cookie;
+ 
+ 	switch (cmd) {
+ 	case SNDRV_PCM_TRIGGER_START:
+@@ -586,9 +501,11 @@
+ 		desc->callback = k230_pdm_dma_complete;
+ 		desc->callback_param = pdm;
+ 
++		cookie = dmaengine_submit(desc);
++		if (dma_submit_error(cookie))
++			return cookie;
++
+ 		WRITE_ONCE(pdm->running, true);
+-
+-		dmaengine_submit(desc);
+ 		dma_async_issue_pending(pdm->chan);
+ 		break;
+ 
+@@ -602,10 +519,10 @@
+ 				  AUDIO_IN_RIGHT_ALIGN, K230_PDM_FIFO_TRIGGER);
+ 		dmaengine_terminate_async(pdm->chan);
+ 
+-		if (pdm->desyncs)
++		if (READ_ONCE(pdm->framer.desyncs))
+ 			dev_warn(pdm->dev,
+ 				 "%lu channel tag desyncs during capture\n",
+-				 pdm->desyncs);
++				 READ_ONCE(pdm->framer.desyncs));
+ 		break;
+ 
+ 	default:
+@@ -755,7 +672,7 @@
+ 	/*
+ 	 * Both edges give two microphones per line, so this is at most
+ 	 * K230_PDM_MAX_DATA_LINES * 2 == K230_PDM_MAX_CHANNELS. No combination
+-	 * the checks above let through can overflow accum[].
++	 * the checks above let through can name a channel outside the framer.
+ 	 */
+ 	pdm->max_channels = pdm->data_lines *
+ 			    (pdm->edge == AUDIO_IN_PDM_BOTH ? 2 : 1);
+@@ -896,6 +813,8 @@
+ 		 pdm->edge == AUDIO_IN_PDM_BOTH ? "both" :
+ 			pdm->edge == AUDIO_IN_PDM_RISING ? "rising" : "falling",
+ 		 k230_pdm_oversample_factor(pdm), pdm->max_channels);
++
++	dev_info(&pdev->dev, "K230 Rust PDM framing and cyclic PDMA active\n");
+ 
+ 	return 0;
+ 
+--- a/sound/soc/canaan/Makefile
++++ b/sound/soc/canaan/Makefile
+@@ -1,4 +1,4 @@
+-snd-soc-canaan-k230-audio-objs := canaan_k230_audio.o
++snd-soc-canaan-k230-audio-objs := canaan_k230_audio.o k230-pdm_hw-rust.o
+ obj-$(CONFIG_SND_SOC_CANAAN_K230_AUDIO) += snd-soc-canaan-k230-audio.o
+ 
+ snd-soc-canaan-k230-inno-objs := canaan_k230_inno.o
+@@ -6,6 +6,30 @@
+ obj-$(CONFIG_SND_SOC_CANAAN_K230_INNO) += snd-soc-canaan-k230-inno.o
+ 
+ 
+-snd-soc-canaan-k230-pdm-objs := canaan_k230_pdm.o
++snd-soc-canaan-k230-pdm-objs := canaan_k230_pdm.o k230-pdm-rust.o
+ 
+ obj-$(CONFIG_SND_SOC_CANAAN_K230_PDM) += snd-soc-canaan-k230-pdm.o
++
++targets += k230-pdm_hw-rust.o
++
++quiet_cmd_k230_pdm_hw_rust = RUSTC   $@
++      cmd_k230_pdm_hw_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_pdm_hw_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-audio-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-pdm_hw-rust.o: $(src)/k230-pdm_hw-rust.rs $(src)/k230-audio-rust.lds FORCE
++	$(call if_changed,k230_pdm_hw_rust)
++
++targets += k230-pdm-rust.o
++
++quiet_cmd_k230_pdm_rust = RUSTC   $@
++      cmd_k230_pdm_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_pdm_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-audio-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-pdm-rust.o: $(src)/k230-pdm-rust.rs $(src)/k230-audio-rust.lds FORCE
++	$(call if_changed,k230_pdm_rust)
+--- a/drivers/iio/adc/k230-adc.c
++++ b/drivers/iio/adc/k230-adc.c
+@@ -25,7 +25,10 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/completion.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
+ #include <linux/io.h>
+ #include <linux/iio/iio.h>
+ #include <linux/kernel.h>
+@@ -33,24 +36,142 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ 
+-#define ADC_MAX_CHANNEL     6
+-#define ADC_MAX_DMA_CHN     3
+-
+-struct k230_adc_regs {
+-	uint32_t trim_reg;
+-	uint32_t cfg_reg;
+-	uint32_t mode_reg;
+-	uint32_t thsd_reg;
+-	uint32_t dma_intr_reg;
+-	uint32_t data_reg[ADC_MAX_CHANNEL];
+-	uint32_t data_dma[ADC_MAX_DMA_CHN];
+-};
+-
+ struct k230_adc_priv {
+ 	void __iomem *base;
+-	struct clk *clk;
+ 	struct mutex lock;
+ };
++
++extern void k230_adc_rust_init(void __iomem *base);
++extern int k230_adc_rust_sample(void __iomem *base, u32 channel);
++u32 k230_adc_read32(void __iomem *base, u32 offset);
++void k230_adc_write32(void __iomem *base, u32 offset, u32 value);
++void k230_adc_sleep_us(u32 delay);
++
++u32 k230_adc_read32(void __iomem *base, u32 offset)
++{
++	return readl(base + offset);
++}
++
++void k230_adc_write32(void __iomem *base, u32 offset, u32 value)
++{
++	writel(value, base + offset);
++}
++
++void k230_adc_sleep_us(u32 delay)
++{
++	fsleep(delay);
++}
++
++#if IS_ENABLED(CONFIG_DMA_ENGINE)
++#define K230_ADC_BURST_SAMPLES 64
++
++static bool k230_adc_sdma_filter(struct dma_chan *chan, void *unused)
++{
++	return of_device_is_compatible(chan->device->dev->of_node, "canaan,gdma");
++}
++
++static void k230_adc_dma_complete(void *data)
++{
++	complete(data);
++}
++
++/*
++ * Sample the SAR converter using its documented single-shot mode, then
++ * stage the batch in DDR using the SDMA memory-to-memory engine.
++ */
++static ssize_t k230_adc_dma_burst(struct iio_dev *indio_dev, uintptr_t unused,
++				 const struct iio_chan_spec *spec, char *buf)
++{
++	struct k230_adc_priv *priv = iio_priv(indio_dev);
++	const size_t bytes = K230_ADC_BURST_SAMPLES * sizeof(u32);
++	struct dma_async_tx_descriptor *desc;
++	struct device *dma_dev;
++	struct dma_chan *chan;
++	dma_cap_mask_t mask;
++	dma_addr_t src_phys, dst_phys;
++	dma_cookie_t cookie;
++	DECLARE_COMPLETION_ONSTACK(done);
++	u32 *src, *dst;
++	ssize_t len;
++	int i;
++
++	dma_cap_zero(mask);
++	dma_cap_set(DMA_MEMCPY, mask);
++	chan = dma_request_channel(mask, k230_adc_sdma_filter, NULL);
++	if (!chan)
++		return -ENODEV;
++
++	dma_dev = dmaengine_get_dma_device(chan);
++	len = -ENOMEM;
++	src = dma_alloc_coherent(dma_dev, bytes, &src_phys, GFP_KERNEL);
++	if (!src)
++		goto release_chan;
++	dst = dma_alloc_coherent(dma_dev, bytes, &dst_phys, GFP_KERNEL);
++	if (!dst)
++		goto free_src;
++
++	mutex_lock(&priv->lock);
++	for (i = 0; i < K230_ADC_BURST_SAMPLES; i++) {
++		len = k230_adc_rust_sample(priv->base, spec->channel);
++		if (len < 0)
++			break;
++		src[i] = len;
++	}
++	mutex_unlock(&priv->lock);
++	if (len < 0)
++		goto free_dst;
++
++	memset(dst, 0xff, bytes);
++	dma_wmb();
++	len = -EIO;
++	desc = dmaengine_prep_dma_memcpy(chan, dst_phys, src_phys, bytes,
++					DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
++	if (!desc)
++		goto free_dst;
++	desc->callback = k230_adc_dma_complete;
++	desc->callback_param = &done;
++	cookie = dmaengine_submit(desc);
++	if (dma_submit_error(cookie)) {
++		len = cookie;
++		goto free_dst;
++	}
++	dma_async_issue_pending(chan);
++	if (!wait_for_completion_timeout(&done, msecs_to_jiffies(500))) {
++		dmaengine_terminate_sync(chan);
++		len = -ETIMEDOUT;
++		goto free_dst;
++	}
++	dmaengine_synchronize(chan);
++	dma_rmb();
++	if (memcmp(src, dst, bytes))
++		goto free_dst;
++
++	len = 0;
++	for (i = 0; i < K230_ADC_BURST_SAMPLES; i++)
++		len += sysfs_emit_at(buf, len, "%u%c", dst[i],
++				     i == K230_ADC_BURST_SAMPLES - 1 ? '\n' : ' ');
++
++free_dst:
++	dma_free_coherent(dma_dev, bytes, dst, dst_phys);
++free_src:
++	dma_free_coherent(dma_dev, bytes, src, src_phys);
++release_chan:
++	dma_release_channel(chan);
++	return len;
++}
++
++static const struct iio_chan_spec_ext_info k230_adc_ext_info[] = {
++	{
++		.name = "dma_burst_raw",
++		.shared = IIO_SEPARATE,
++		.read = k230_adc_dma_burst,
++	},
++	{ }
++};
++#define K230_ADC_EXT_INFO k230_adc_ext_info
++#else
++#define K230_ADC_EXT_INFO NULL
++#endif
+ 
+ #define K230_ADC_CHANNEL(n)						\
+ 	{								\
+@@ -58,6 +179,7 @@
+ 		.datasheet_name		= "channel"#n,			\
+ 		.type			= IIO_VOLTAGE,			\
+ 		.indexed		= 1,				\
++		.ext_info		= K230_ADC_EXT_INFO,		\
+ 		.info_mask_separate	= BIT(IIO_CHAN_INFO_RAW),	\
+ 	}
+ 
+@@ -70,47 +192,6 @@
+ 	K230_ADC_CHANNEL(5),
+ };
+ 
+-static int k230_adc_init(struct k230_adc_priv *dev)
+-{
+-	struct k230_adc_regs *regs = dev->base;
+-	uint32_t data;
+-
+-	data = readl(&regs->trim_reg);
+-	data &= ~(0x1);
+-	writel(data, &regs->trim_reg);
+-	data |= (0x1) | (0x1 << 20);
+-	writel(data, &regs->trim_reg);
+-	fsleep(1000);
+-	data &= ~(0x1 << 20);
+-	writel(data, &regs->trim_reg);
+-
+-	writel(0x0, &regs->mode_reg);
+-	mutex_init(&dev->lock);
+-
+-	return 0;
+-}
+-
+-static int k230_adc_read(struct k230_adc_priv *dev, int channel)
+-{
+-	struct k230_adc_regs *regs = dev->base;
+-	int ret = -ETIMEDOUT, timeout;
+-
+-	mutex_lock(&dev->lock);
+-
+-	writel(channel | 0x10, &regs->cfg_reg);
+-	for (timeout = 0; timeout < 1000; timeout++) {
+-		if ((readl(&regs->cfg_reg) & 0x10100) == 0x10000) {
+-			ret = readl(&regs->data_reg[channel]);
+-			break;
+-		}
+-		fsleep(1);
+-	}
+-
+-	mutex_unlock(&dev->lock);
+-
+-	return ret;
+-}
+-
+ static int k230_adc_read_raw(struct iio_dev *indio_dev,
+ 			     struct iio_chan_spec const *chan, int *val,
+ 			     int *val2, long mask)
+@@ -122,7 +203,9 @@
+ 		if (chan->type != IIO_VOLTAGE)
+ 			return -EINVAL;
+ 
+-		*val = k230_adc_read(priv, chan->channel);
++		mutex_lock(&priv->lock);
++		*val = k230_adc_rust_sample(priv->base, chan->channel);
++		mutex_unlock(&priv->lock);
+ 		if (*val < 0)
+ 			return *val;
+ 
+@@ -143,6 +226,7 @@
+ 	struct iio_dev *indio_dev;
+ 	struct k230_adc_priv *priv;
+ 	struct device *dev = &pdev->dev;
++	struct clk *clk;
+ 	int ret;
+ 
+ 	indio_dev = devm_iio_device_alloc(dev, sizeof(*priv));
+@@ -156,19 +240,12 @@
+ 	if (IS_ERR(priv->base))
+ 		return PTR_ERR(priv->base);
+ 
+-	priv->clk = devm_clk_get(dev, NULL);
+-	if (IS_ERR(priv->clk)) {
+-		dev_err(dev, "Failed getting clock\n");
+-		return ret;
+-	}
+-
+-	ret = clk_prepare_enable(priv->clk);
+-	if (ret) {
+-		dev_err(dev, "Could not prepare or enable clock.\n");
+-		return ret;
+-	}
+-
+-	k230_adc_init(priv);
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "could not enable ADC clock\n");
++
++	mutex_init(&priv->lock);
++	k230_adc_rust_init(priv->base);
+ 
+ 	indio_dev->name = dev_name(dev);
+ 	indio_dev->modes = INDIO_DIRECT_MODE;
+@@ -178,7 +255,9 @@
+ 
+ 	ret = devm_iio_device_register(dev, indio_dev);
+ 	if (ret)
+-		dev_err(dev, "could not register k230-adc");
++		dev_err(dev, "could not register k230-adc\n");
++	else
++		dev_info(dev, "K230 Rust SARADC single-shot active\n");
+ 
+ 	return ret;
+ }
+--- a/drivers/iio/adc/Makefile
++++ b/drivers/iio/adc/Makefile
+@@ -130,4 +130,17 @@
+ obj-$(CONFIG_XILINX_AMS) += xilinx-ams.o
+ obj-$(CONFIG_SD_ADC_MODULATOR) += sd_adc_modulator.o
+ obj-$(CONFIG_XUANTIE_TH1520_ADC) += th1520-adc.o
+-obj-$(CONFIG_K230_ADC) += k230-adc.o
++k230-adc-driver-y := k230-adc.o k230-adc-rust.o
++obj-$(CONFIG_K230_ADC) += k230-adc-driver.o
++
++targets += k230-adc-rust.o
++
++quiet_cmd_k230_adc_rust = RUSTC   $@
++      cmd_k230_adc_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_adc_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-audio-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-adc-rust.o: $(src)/k230-adc-rust.rs $(src)/k230-audio-rust.lds FORCE
++	$(call if_changed,k230_adc_rust)
+--- a/arch/riscv/boot/dts/canaan/k230-canmv-dongshanpi-lpddr4.dts
++++ b/arch/riscv/boot/dts/canaan/k230-canmv-dongshanpi-lpddr4.dts
+@@ -28,6 +28,17 @@
+ 
+ / {
+ 	model = "DongshanPi K230 LPDDR4 with AML020T";
++	/* Internal PDM/PDMA test route. The board has an analog microphone. */
++	sound-pdm-test {
++		compatible = "canaan,k230-audio-pdm";
++		canaan,model = "AIMaix_PDM_Test";
++		clocks = <&pdm_clk>;
++		clock-names = "pdm";
++		dmas = <&pdma 1 0xfff 0 0x21>;
++		dma-names = "rx";
++		canaan,pdm-io-group = "io27-28";
++	};
++
+ 	aliases {
+ 		i2c0 = &i2c0;
+ 		i2c1 = &i2c1;

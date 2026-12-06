@@ -260,6 +260,20 @@ audio_sources = (
     for name, source in audio_sources
 ))
 
+shutil.copyfile(Path(__file__).with_name("0086-k230-pdm-adc-rust.patch"),
+                kernel_patches / "0086-k230-pdm-adc-rust.patch")
+capture_sources = (
+    ("sound/soc/canaan/k230-pdm_hw-rust.rs", audio / "pdm-hw.rs"),
+    ("sound/soc/canaan/k230-pdm-rust.rs", audio / "pdm.rs"),
+    ("sound/soc/canaan/k230-audio-rust.lds", driver / "kernel.lds"),
+    ("drivers/iio/adc/k230-adc-rust.rs", audio / "adc.rs"),
+    ("drivers/iio/adc/k230-audio-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0087-k230-pdm-adc-rust-source.patch").write_text("".join(
+    new_kernel_file(name, source.read_text(encoding="utf-8"))
+    for name, source in capture_sources
+))
+
 
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
