@@ -13,6 +13,7 @@
 | 编译 Rust I²C0 并上板检验 GC2093 | [I²C0 内核实现与真机记录](docs/rust-i2c0.md) |
 | 分两轮编译和烧录媒体驱动 | [GC2093、CSI/VVCAM 与 AML020T DRM/DSI](docs/rust-media.md) |
 | 验证 Rust 采集队列、DMA 与 VO 翻页 | [采集缓冲和翻页的构建与真机记录](docs/rust-video-buffers.md) |
+| 移植 AI2D 和 KPU 内核完成路径 | [Rust AI2D / GNNE 构建与推理对照](docs/rust-inference-drivers.md) |
 | 查各控制器的接入与重构状态 | [控制器目录](https://github.com/Rongkangqi/k230_linux_rust/wiki/09-Controller-Catalog) |
 | 阅读检测应用、底层封装和板级补丁 | [apps/yolov8](apps/yolov8) · [boards/aimaix](boards/aimaix) |
 

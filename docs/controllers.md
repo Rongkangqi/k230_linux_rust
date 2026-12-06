@@ -45,7 +45,8 @@
 | IP | 接线、驱动与上层 |
 | --- | --- |
 | CSI-2/D-PHY、ISP、DeWarp | 摄像头供电和控制由 I²C、时钟和 GPIO 完成。像素从 CSI D-PHY 进 SoC，核对时钟对、数据 lane、顺序、模式和像素格式。VVCAM 与 ISP 服务配置传感器及 V4L2 输出，DeWarp 的路径以板上媒体配置为准。 |
-| AI2D、KPU/GNNE、non-AI2D | `drivers/misc/canaan/{ai2d,gnne}`、nncase/SDK 实现张量前处理和 KPU 调度。AI2D 负责输入尺寸、布局、数据类型转换；non-AI2D 是另一个图像变换块。用同一张量核对 shape、stride、缓冲区寿命及输出。Rust 应用可使用 nncase FFI，再将后处理逐步迁移。 |
+| AI2D、KPU/GNNE | `drivers/misc/canaan/{ai2d,gnne}` 负责 Linux 的设备接入和用户态完成通知。Rust 实现 IRQ 应答、完成位和 AI2D DMA 地址校验。nncase/SDK 提供预处理配置和 KPU 任务调度。用同一组输入检查原始张量、检测结果和 IRQ 计数。见 [AI2D 与 KPU 复现记录](rust-inference-drivers.md)。 |
+| Non-AI2D | 独立图像变换块，可从设备树及其 PLIC 硬件源追到独立驱动。为其建立单独的格式、步长和 DMA 用例。 |
 | VO、MIPI DSI、Panel | DRM/KMS 连接 plane、CRTC、encoder/connector 和 panel。板级看 DSI lane、复位、供电、DCS 初始化、像素时序和链路速率。源码在 `drivers/gpu/drm/canaan`、`drivers/gpu/drm/panel/panel-canaan-universal.c`。用 connector 模式、活动 plane 和 framebuffer 提交验证。 |
 | GPU 与 VPU | DT 的 GC8000UL GPU 可由 SDK 图形栈使用；VPU 是媒体编码/解码单元，接 SDK vcodec/媒体接口。分别验证合成结果或固定码流，保留 DMA 缓冲、像素格式和同步契约。 |
 | TRNG、OTP 与加密 | TRNG 走 `drivers/char/hw_random/k230-rng.c`，上层程序一般通过 Linux `getrandom`。OTP 走 NVMEM provider；设备保护、工厂区和不可逆写入由平台流程管理。AES/HASH/RSA 由 `drivers/crypto/canaan` 接入内核加密框架。可从 `/proc/crypto` 和驱动 probe 检查实现。 |

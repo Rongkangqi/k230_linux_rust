@@ -35,8 +35,11 @@ preview=$!
 sleep 2
 for sample in $(seq 1 60); do
     kill -0 "$preview"
-    awk -F= '/^[ \t]*fb=[1-9][0-9]*$/ {print $2}' "$state" >>"$logs/framebuffers.txt"
-    sleep 0.13
+    awk -F= '/^[ \t]*fb=[1-9][0-9]*$/ {fb = $2}
+             /^[ \t]*active=1$/ {active = 1}
+             END {if (active && fb) print fb}' "$state" >>"$logs/framebuffers.txt"
+    # Vary the sampling interval to avoid measuring the same side of the flip.
+    if [ "$((sample % 2))" -eq 0 ]; then sleep 0.031; else sleep 0.047; fi
 done
 gc2093-probe
 wait "$preview"
