@@ -10,8 +10,8 @@
 
 ## 后续依赖与验收顺序
 
-1. **I²S 与片内 codec。** 本轮通过现有 PCM 路径验证 PDMA。后续移植 I²S/ASoC 时保留 TX/RX 请求号、FIFO 宽度、maxburst、MCLK 和启动/停止次序。再用已知音源或回环量化音频结果。
-2. **PDM、ADC 和其他 PDMA 客户端。** 先核对底板是否接线、设备树是否启用，再提供实际 FIFO 和请求线验证。UART、I²C 和 JAMLINK 的请求号可查手册，启用 DMA 前仍需确认 Linux 客户端配置。I²C0 的 GC2093 路径继续通过已验证的中断传输工作。
+1. **I²S、片内 codec、PDM 和 SARADC。** 已迁移音频和单次转换逻辑。验收覆盖 PCM 录放回环、PDM 循环 PDMA，以及 SARADC 样本的 SDMA 批量搬运。外接数字麦克风和 SARADC 原生请求线的验收条件见 [音频与 SARADC 真机记录](rust-i2s-codec-pdm-adc.md)。
+2. **其他 PDMA 客户端。** UART、I²C 和 JAMLINK 的请求号可查手册，启用 DMA 前逐个确认底板接线、Linux 客户端和 FIFO 配置。I²C0 的 GC2093 路径继续通过已验证的中断传输工作。
 3. **SDMA 的其他模式。** 用 DMAEngine 标准 memcpy 建立线性拷贝基线后，按消费者需求接入二维取行、固定值填充或解压联动。二维测试需校验源步长、目标紧凑布局和保护区。
 4. **归入各子系统的专用 DMA。** eMMC/SDHCI ADMA、USB 控制器 DMA、CSI/ISP 的捕获 DMA 和 VO 扫描属于各自子系统。后续按实际驱动和硬件连接逐个验收，使用固定数据、错误恢复和长时间运行作为准入条件。
 

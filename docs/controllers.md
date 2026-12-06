@@ -30,7 +30,7 @@
 | UART | TX 对 RX、RX 对 TX、共地，核对 TTL 电压；硬件流控需要 RTS/CTS。DT 定义 pinctrl、时钟和 IRQ，控制台还由 aliases、chosen 与内核参数决定。 | `drivers/tty/serial/8250/8250_dw.c`，`/dev/ttyS*`；UART0 实测 115200 8N1。Rust 用户态可走 termios。 [K230 UART](https://www.kendryte.com/k230_linux/en/main/app_develop_guide/driver/uart.html) |
 | I²C | SDA/SCL 开漏，需要对应电压的上拉；配置 pinctrl、SCL 频率和正确的 7 位地址。常规外设用 DT 总线子节点描述，AIMaix 这颗传感器由 VVCAM 实例驱动。 | `drivers/i2c/busses/i2c-designware-{platdrv,master}.c`，`/dev/i2c-*`；用芯片 ID 的组合读验证。 [K230 I²C](https://www.kendryte.com/k230_linux/en/main/app_develop_guide/driver/i2c.html) |
 | SPI/QSPI | SCLK、MOSI、MISO、CS，四线模式加 IO2/IO3。子节点声明 chip-select、时钟上限及 CPOL/CPHA；Flash、外设协议各自核对。 | `drivers/spi/`；SPI flash 通过 SPI-NOR/MTD，其他器件用相应驱动。此 DT 的三路 SPI 均禁用，需先分配引脚和设备节点。 [K230 SPI](https://www.kendryte.com/k230_linux/en/main/app_develop_guide/driver/spi.html) |
-| PWM、ADC | PWM 选复用引脚、周期、占空比、极性，连接背光时用 backlight 消费者。ADC 核对输入范围、通道、参考电压、共地和前端分压。 | `drivers/pwm/pwm-k230.c` 与 `drivers/iio/adc/k230-adc.c`；看 PWM 状态/波形，IIO 用 `/sys/bus/iio/devices/` 读 raw 和 scale。 |
+| PWM、SARADC | PWM 选复用引脚、周期、占空比、极性，连接背光时用 backlight 消费者。SARADC 核对输入范围、通道、参考电压、共地和前端分压。 | `drivers/pwm/pwm-k230.c` 与 `drivers/iio/adc/k230-adc.c`。Rust SARADC 处理单次转换，通过 IIO 读取码值或经 SDMA 暂存一批结果。见 [音频与 SARADC 真机记录](rust-i2s-codec-pdm-adc.md)。 |
 | RTC、WDT、温度传感器 | RTC 检查外部或低速时钟与掉电保持；WDT 检查复位域及超时时间；温度按 thermal zone、trip 和校准绑定。 | `drivers/rtc/rtc-k230.c`、DesignWare watchdog、`drivers/thermal/canaan_thermal.c`；检查 `/sys/class/rtc`、`/sys/class/watchdog`、`/sys/class/thermal`。WDT 超时试验需要允许设备重启。 |
 
 ## 存储、通信与音频
@@ -39,7 +39,7 @@
 | --- | --- |
 | SDHCI0/1、eMMC、SDIO | CLK、CMD、DAT、上下拉、电源与 I/O 电压由板级设计决定。DT 要设置 `bus-width`、供电、能力、卡检测或 `non-removable`。`canaan,k230-dw-mshc` 接入 MMC，实测根盘 `/dev/mmcblk0`；用 `dmesg`、`/sys/bus/mmc/devices`、`/proc/partitions` 区分控制器号、设备号与分区号。SDIO 外设还可能依赖电源时序、复位和固件。 |
 | USB OTG | 检查 DP/DM、VBUS、ID 或 Type-C 角色、PHY 和供电；DT `dr_mode` 应对应端口角色。Linux 使用主机总线或 UDC/gadget，分别看 `/sys/bus/usb/devices` 与 `/sys/class/udc`。K230 BootROM 的下载模式由固件进入。 |
-| I²S、PDM、片内音频 codec | 确定主从关系、MCLK/BCLK/LRCLK、样本位宽、时隙与采样率；PDM 有单独的时钟和数据，模拟口还要看 MIC 偏置与功放。ASoC 将 CPU DAI、codec、DMA 和声卡连接起来；源码见 `sound/soc/{canaan,dwc_canaan,codecs}`。用 `arecord -l`、`aplay -l` 和一段已知 PCM 验证。 |
+| I²S、PDM、片内音频 codec | 确定主从关系、MCLK/BCLK/LRCLK、样本位宽、时隙与采样率。ASoC 将 CPU DAI、codec、DMA 和声卡连接起来。Rust 接管 I²S 格式/FIFO/触发、codec 音频 ADC/DAC 时序，以及 PDM 寄存器和 PCM 帧重组。见 [音频与 SARADC 真机记录](rust-i2s-codec-pdm-adc.md)。 |
 
 ## 摄像头、推理、显示与安全
 
