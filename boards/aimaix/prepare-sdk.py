@@ -221,6 +221,18 @@ gdma_sources = (
 ))
 
 
+shutil.copyfile(Path(__file__).with_name("0080-k230-pdma-rust.patch"),
+                kernel_patches / "0080-k230-pdma-rust.patch")
+pdma_sources = (
+    ("k230-pdma-rust.rs", memory / "pdma.rs"),
+    ("k230-pdma-rust.lds", driver / "kernel.lds"),
+)
+(kernel_patches / "0081-k230-pdma-rust-source.patch").write_text("".join(
+    new_kernel_file(f"drivers/dma/{name}", source.read_text(encoding="utf-8"))
+    for name, source in pdma_sources
+))
+
+
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=sdk, capture_output=True).returncode == 0

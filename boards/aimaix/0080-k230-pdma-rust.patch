@@ -1,0 +1,847 @@
+--- a/drivers/dma/k230_peridma.c
++++ b/drivers/dma/k230_peridma.c
+@@ -27,91 +27,45 @@
+ 
+ #include "virt-dma.h"
+ 
+-#define PDMA_MAX_LINE_SIZE 0x3FFFFFFF
+-
+-/* interrupt mask */
+-#define PDONE_INT 0x00000001
+-#define PITEM_INT 0x00000100
+-#define PPAUSE_INT 0x00010000
+-#define PTOUT_INT 0x01000000
+-
+-/*
+- * All four sources of one channel. Both PDMA_INT_MASK and PDMA_INT_STAT lay the
+- * channels out the same way - done in bits[7:0], node in [15:8], pause in
+- * [23:16], device timeout in [31:24] - so one shifted constant addresses a
+- * whole channel in either register (TRM 2.5.1, PDMA_INT_MASK / PDMA_INT_STATUS).
+- */
+-#define PALL_INT (PDONE_INT | PITEM_INT | PPAUSE_INT | PTOUT_INT)
+-
+-/* llt structure */
+-struct pdma_llt_t {
+-	u32 line_size : 30;
+-	u32 pause : 1;
+-	u32 node_intr : 1;
+-	u32 src_addr;
+-	u32 dst_addr;
+-	u32 next_llt_addr;
++#define PDMA_EVENT_DONE		BIT(0)
++#define PDMA_EVENT_TIMEOUT	BIT(3)
++
++struct pdma_rust_transfer {
++	u32 config;
++	__le32 node[4];
+ };
+ 
+-/* register structure */
+-struct pdma_ch_cfg_t { /*  */
+-	u32 ch_src_type : 1;
+-	u32 ch_dev_hsize : 2;
+-	u32 reserved0 : 1;
+-	u32 ch_dat_endian : 2;
+-	u32 reserved1 : 2;
+-	u32 ch_dev_blen : 4;
+-	u32 ch_priority : 4;
+-	u32 ch_dev_tout : 12;
+-	u32 reserved2 : 4;
+-};
+-
+-/**
+- * @param TX: means transmitting data from system memory
+- *            to external peripheral devices
+- * @param RX: means receiving data from peripheral devices
+- *            to system memory
+- */
+-enum pdma_rxtx_e {
+-	TX = 0,
+-	RX = 1,
+-};
+-
+-enum pdma_ch_e {
+-	PDMA_CH_0 = 0,
+-	PDMA_CH_1 = 1,
+-	PDMA_CH_2 = 2,
+-	PDMA_CH_3 = 3,
+-	PDMA_CH_4 = 4,
+-	PDMA_CH_5 = 5,
+-	PDMA_CH_6 = 6,
+-	PDMA_CH_7 = 7,
+-	PDMA_CH_MAX,
+-};
+-
+-enum pdma_burst_len_e {
+-	PBURST_LEN_1 = 0,
+-	PBURST_LEN_2 = 1,
+-	PBURST_LEN_3 = 2,
+-	PBURST_LEN_4 = 3,
+-	PBURST_LEN_5 = 4,
+-	PBURST_LEN_6 = 5,
+-	PBURST_LEN_7 = 6,
+-	PBURST_LEN_8 = 7,
+-	PBURST_LEN_9 = 8,
+-	PBURST_LEN_10 = 9,
+-	PBURST_LEN_11 = 10,
+-	PBURST_LEN_12 = 11,
+-	PBURST_LEN_13 = 12,
+-	PBURST_LEN_14 = 13,
+-	PBURST_LEN_15 = 14,
+-	PBURST_LEN_16 = 15,
+-};
+-
+-/* Global register offsets */
+-#define PDMA_CH_EN 0x0
+-#define PDMA_INT_MASK 0x4
+-#define PDMA_INT_STAT 0x8
++extern int k230_pdma_rust_prepare(struct pdma_rust_transfer *out, u32 dir, u32 width,
++				 u32 burst, u32 priority, u32 timeout, u32 endian,
++				 u64 src, u64 dst, u64 len);
++extern void k230_pdma_rust_program(void __iomem *regs, u32 chan, u32 request,
++				  const struct pdma_rust_transfer *xfer,
++				  void *llt, u32 dma);
++extern void k230_pdma_rust_channel(void __iomem *regs, u32 chan, bool enable);
++extern void k230_pdma_rust_control(void __iomem *regs, u32 chan, u32 command);
++extern void k230_pdma_rust_clear(void __iomem *regs, u32 chan);
++extern void k230_pdma_rust_init(void __iomem *regs, u32 channels);
++extern u32 k230_pdma_rust_irq(void __iomem *regs);
++extern u32 k230_pdma_rust_events(u32 status, u32 chan);
++
++u32 k230_pdma_read32(void __iomem *regs, u32 offset);
++void k230_pdma_write32(void __iomem *regs, u32 offset, u32 value);
++void k230_pdma_dma_publish(void);
++
++u32 k230_pdma_read32(void __iomem *regs, u32 offset)
++{
++	return ioread32(regs + offset);
++}
++
++void k230_pdma_write32(void __iomem *regs, u32 offset, u32 value)
++{
++	iowrite32(value, regs + offset);
++}
++
++void k230_pdma_dma_publish(void)
++{
++	dma_wmb();
++}
+ 
+ /* Channel register offsets */
+ #define CH_CTL 0x0
+@@ -169,16 +123,6 @@
+ 	PERI_DEV_SEL_MAX,
+ };
+ 
+-/* usr pdma structure */
+-struct usr_pdma_cfg_t {
+-	enum pdma_ch_e ch;
+-	enum ch_peri_dev_sel_t device;
+-	dma_addr_t src_addr;
+-	dma_addr_t dst_addr;
+-	u32 line_size;
+-	struct pdma_ch_cfg_t pdma_ch_cfg;
+-};
+-
+ enum ch_dat_endian_t {
+ 	DAT_ENDIAN_DEF,
+ 	DAT_ENDIAN_TWO_BYTE,
+@@ -187,16 +131,9 @@
+ 	DAT_ENDIAN_MAX
+ };
+ 
+-enum ch_dev_hsize_t {
+-	DEV_HSIZE_ONE_BYTE,
+-	DEV_HSIZE_TWO_BYTE,
+-	DEV_HSIZE_FOUR_BYTE,
+-	DEV_HSIZE_INVALID
+-};
+-
+ /** DMA Driver **/
+ struct k230_peridma_hwdesc {
+-	struct usr_pdma_cfg_t usr_pdma_chn_cfg;
++	struct pdma_rust_transfer xfer;
+ 	bool last;
+ 	struct list_head list;
+ };
+@@ -234,6 +171,8 @@
+ 
+ struct k230_peridma_pchan {
+ 	struct k230_peridma_dev *pdev;
++	void *llt;
++	dma_addr_t llt_dma;
+ 	/* Register base of channel */
+ 	void __iomem *ch_regs;
+ 	u8 id;
+@@ -255,13 +194,6 @@
+ 	spinlock_t lock;
+ };
+ 
+-struct pdma_chn_llt_t {
+-	dma_addr_t llt_list_p;
+-	struct pdma_llt_t *llt_list_v;
+-	bool use;
+-};
+-static struct pdma_chn_llt_t g_pdma_llt_list[CH_NUM];
+-
+ static void free_pchan(struct k230_peridma_dev *pdev,
+ 		       struct k230_peridma_pchan *pchan);
+ 
+@@ -332,102 +264,34 @@
+ //	vchan_free_chan_resources(&pvchan->vchan);
+ // }
+ 
+-/*
+- * PDMA_INT_STAT is write-one-to-clear, so only the bits belonging to this
+- * channel may be written: reading the register and writing the value back -
+- * which is what this used to do - also wipes whatever another channel had just
+- * latched, losing its interrupt.
+- */
+-static inline void peridma_pchan_irq_clear(struct k230_peridma_pchan *pchan)
++static void peridma_pchan_irq_clear(struct k230_peridma_pchan *pchan)
++{
++	k230_pdma_rust_clear(pchan->pdev->base, pchan->id);
++}
++
++static void peridma_pchan_set_enabled(struct k230_peridma_pchan *pchan, bool enable)
+ {
+ 	struct k230_peridma_dev *pdev = pchan->pdev;
+-
+-	iowrite32(PALL_INT << pchan->id, pdev->base + PDMA_INT_STAT);
+-}
+-
+-static inline void peridma_pchan_irq_enable(struct k230_peridma_pchan *pchan)
+-{
+-	struct k230_peridma_dev *pdev = pchan->pdev;
+-	u32 reg;
+-	u32 ch_id = pchan->id;
+-
+-	reg = ioread32(pdev->base + PDMA_INT_MASK);
+-	reg &= ~(PALL_INT << ch_id);
+-	iowrite32(reg, pdev->base + PDMA_INT_MASK);
+-
+-	reg = ioread32(pdev->base + PDMA_CH_EN);
+-	reg |= (1 << ch_id);
+-	iowrite32(reg, pdev->base + PDMA_CH_EN);
+-}
+-
+-static inline void peridma_pchan_irq_disable(struct k230_peridma_pchan *pchan)
+-{
+-	struct k230_peridma_dev *pdev = pchan->pdev;
+-	u32 reg;
+-	u32 ch_id = pchan->id;
+-
+-	reg = ioread32(pdev->base + PDMA_CH_EN);
+-	reg &= (~(1 << ch_id));
+-	iowrite32(reg, pdev->base + PDMA_CH_EN);
+-
+-	reg = ioread32(pdev->base + PDMA_INT_MASK);
+-	reg |= (PALL_INT << ch_id);
+-	iowrite32(reg, pdev->base + PDMA_INT_MASK);
+-}
+-
+-static inline void peridma_pchan_start(struct k230_peridma_pchan *pchan)
+-{
+-	u32 reg = 0;
+-
+-	reg = 0x1;
+-
+-	iowrite32(reg, pchan->ch_regs + CH_CTL);
+-}
+-
+-static inline void peridma_pchan_stop(struct k230_peridma_pchan *pchan)
+-{
+-	u32 reg = 0;
+-
+-	reg = 0x2;
+-
+-	iowrite32(reg, pchan->ch_regs + CH_CTL);
+-}
+-
+-// static inline void peridma_pchan_pause(struct k230_peridma_pchan *pchan)
+-// {
+-//	return;
+-// }
+-
+-static inline void peridma_pchan_resume(struct k230_peridma_pchan *pchan)
+-{
+-	u32 reg = 0;
+-
+-	reg = 0x4;
+-
+-	iowrite32(reg, pchan->ch_regs + CH_CTL);
+-}
+-
+-static void k230_peridma_hw_init(struct k230_peridma_dev *pdev)
+-{
+-	u32 i;
+-
+-	iowrite32(0, pdev->base + PDMA_CH_EN);
+-
+-	/*
+-	 * Shield every channel until one is handed out, and unshield it in
+-	 * peridma_pchan_irq_enable(). The mask is active high and resets to
+-	 * zero, so leaving it alone - or zeroing it, as this used to - lets a
+-	 * channel nobody owns raise the shared PDMA_ALL_CHANNEL interrupt.
+-	 *
+-	 * The status register is write-one-to-clear, so clearing the latches
+-	 * left over from whatever ran before Linux means writing ones, not the
+-	 * zero that was here before and did nothing at all.
+-	 */
+-	iowrite32(GENMASK(31, 0), pdev->base + PDMA_INT_MASK);
+-	iowrite32(GENMASK(31, 0), pdev->base + PDMA_INT_STAT);
+-
+-	for (i = 0; i < pdev->nr_channels; i++)
+-		peridma_pchan_stop(&pdev->pchan[i]);
++	unsigned long flags;
++
++	spin_lock_irqsave(&pdev->lock, flags);
++	k230_pdma_rust_channel(pdev->base, pchan->id, enable);
++	spin_unlock_irqrestore(&pdev->lock, flags);
++}
++
++static void peridma_pchan_start(struct k230_peridma_pchan *pchan)
++{
++	k230_pdma_rust_control(pchan->pdev->base, pchan->id, 1);
++}
++
++static void peridma_pchan_stop(struct k230_peridma_pchan *pchan)
++{
++	k230_pdma_rust_control(pchan->pdev->base, pchan->id, 2);
++}
++
++static void peridma_pchan_resume(struct k230_peridma_pchan *pchan)
++{
++	k230_pdma_rust_control(pchan->pdev->base, pchan->id, 4);
+ }
+ 
+ static void peridma_desc_put(struct k230_peridma_desc *desc)
+@@ -458,127 +322,35 @@
+ 	peridma_desc_put(vd_to_k230_peridma_desc(vdesc));
+ }
+ 
+-static enum ch_dev_hsize_t slave_buswidth_to_hsize(enum dma_slave_buswidth buswidth)
+-{
+-	enum ch_dev_hsize_t hsize = DEV_HSIZE_INVALID;
+-
+-	switch (buswidth) {
+-	case DMA_SLAVE_BUSWIDTH_1_BYTE:
+-		hsize = DEV_HSIZE_ONE_BYTE;
+-		break;
+-
+-	case DMA_SLAVE_BUSWIDTH_2_BYTES:
+-		hsize = DEV_HSIZE_TWO_BYTE;
+-		break;
+-
+-	case DMA_SLAVE_BUSWIDTH_4_BYTES:
+-		hsize = DEV_HSIZE_FOUR_BYTE;
+-		break;
+-
+-	default:
+-		hsize = DEV_HSIZE_INVALID;
+-		break;
+-	}
+-
+-	return hsize;
+-}
+-
+-/*
+- * Beats per burst on the peripheral side. The field counts from zero - 0x0 is
+- * a single burst, 0xf is burst 16 (TRM 2.5.1, CHx_CFG chx_dev_blen) - so eight
+- * beats is PBURST_LEN_8 == 7.
+- *
+- * Which value suits a peripheral is the peripheral's business, and that is what
+- * dma_slave_config::maxburst is for; hardcoding eight left a peripheral that
+- * wants a shorter burst no way to ask for one. PDM wants one: its FIFO gains a
+- * single word per sample per data line, so the longer a burst is the longer the
+- * channel is then left waiting on DataReq, and chx_dev_tout allows it only
+- * 0xfff bus cycles of that before it gives up on the transfer.
+- *
+- * Eight stays as both the ceiling and the value used when a peripheral asks for
+- * nothing, so a driver that never sets maxburst behaves as before. I2S does set
+- * it, to four, and so changes: its threshold is half of a sixteen-entry FIFO,
+- * which four fits with a margin where eight sat exactly on the boundary.
+- */
+-static enum pdma_burst_len_e peridma_burst_len(u32 maxburst)
+-{
+-	if (!maxburst || maxburst > 8)
+-		maxburst = 8;
+-
+-	return (enum pdma_burst_len_e)(maxburst - 1);
+-}
+-
+ static struct k230_peridma_hwdesc *
+ generate_hwdesc(struct k230_peridma_vchan *vchan, dma_addr_t src,
+ 		dma_addr_t dest, size_t len, struct dma_slave_config *sconfig,
+ 		enum dma_transfer_direction dir)
+ {
+-	struct k230_peridma_hwdesc *hwdesc = NULL;
+-	enum ch_dev_hsize_t hsize = DEV_HSIZE_INVALID;
++	struct k230_peridma_hwdesc *hwdesc;
++	u32 width, burst;
++	bool rx;
++	int ret;
++
++	if (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM)
++		return NULL;
++	rx = dir == DMA_DEV_TO_MEM;
++	width = rx ? sconfig->src_addr_width : sconfig->dst_addr_width;
++	burst = rx ? sconfig->src_maxburst : sconfig->dst_maxburst;
+ 
+ 	hwdesc = kzalloc(sizeof(*hwdesc), GFP_NOWAIT);
+-
+-	if (dir == DMA_MEM_TO_DEV) {
+-		hsize = slave_buswidth_to_hsize(sconfig->dst_addr_width);
+-		//printk("=======DMA_MEM_TO_DEV hsize:%d\n",hsize);
+-		if (hsize == DEV_HSIZE_INVALID)
+-			goto err_exit;
+-		hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_src_type = TX;
+-		hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_dev_hsize = hsize;
+-	} else if (dir == DMA_DEV_TO_MEM) {
+-		hsize = slave_buswidth_to_hsize(sconfig->src_addr_width);
+-		//printk("=======DMA_DEV_TO_MEM hsize:%d\n",hsize);
+-		if (hsize == DEV_HSIZE_INVALID)
+-			goto err_exit;
+-		hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_src_type = RX;
+-		hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_dev_hsize = hsize;
+-	}
+-	hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_dat_endian = 0;
+-	hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_dev_blen =
+-		peridma_burst_len(dir == DMA_MEM_TO_DEV ? sconfig->dst_maxburst :
+-							 sconfig->src_maxburst);
+-	hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_priority = vchan->priority;
+-	hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg.ch_dev_tout = vchan->dev_tout;
+-
+-	/*
+-	 * Validate DMA addresses are within DDR range.
+-	 *
+-	 * FIFO 寄存器要单独放行：范围检查用的是 addr+len，而 FIFO 是一个固定地址
+-	 * 反复读写、len 是整个传输的长度，所以 addr+len 必然冲出寄存器窗口。
+-	 */
+-	if ( (!k230_dma_addr_in_ddr_or_register(src, len,0x9140f000,0x91410000)) &&
+-	     (K230_I2S_RXDMA_ADDR != src) && (K230_PDM_RXDMA_ADDR != src)) {
+-		dev_err(vchan2dev(vchan),
+-			"pdma: src DMA addr 0x%pad len 0x%zx out of DDR range [0x%lx-0x%lx]\n",
+-			&src, len, K230_DDR_PHYS_START, K230_DDR_PHYS_END);
+-		goto err_exit;
+-	}
+-	if ( (!k230_dma_addr_in_ddr_or_register(dest, len,0x9140f000, 0x91410000)) && (K230_I2S_TXDMA_ADDR != dest)) {
+-		dev_err(vchan2dev(vchan),
+-			"pdma: dst DMA addr 0x%pad len 0x%zx out of DDR range [0x%lx-0x%lx]\n",
+-			&dest, len, K230_DDR_PHYS_START, K230_DDR_PHYS_END);
+-		goto err_exit;
+-	}
+-
+-	hwdesc->usr_pdma_chn_cfg.src_addr = src;
+-	hwdesc->usr_pdma_chn_cfg.dst_addr = dest;
+-	hwdesc->usr_pdma_chn_cfg.device = vchan->dev_sel;
+-	hwdesc->usr_pdma_chn_cfg.line_size = len;
+-
+-	//printk("=======dev_sel:%d,hsize:%d,src:0x%llx,dst:0x%llx,priority:%d,size:%d,tout:0x%x\n",
+-	//vchan->dev_sel,hsize,src,dest,vchan->priority,len,vchan->dev_tout);
+-
+-	//dev_vdbg(vchan2dev(vchan),
+-	//"generate hwdesc(%px): ctl=%x, cfg0=%x, cfg1=%x, dev_tout=%x, dev_sel=%x, src_addr=%x,
+-	//dst_addr=%x\n",
+-	//hwdesc, hwdesc->ctl, hwdesc->cfg0, hwdesc->cfg1, hwdesc->dev_tout, hwdesc->dev_sel,
+-	//hwdesc->src_addr, hwdesc->dst_addr);
+-
++	if (!hwdesc)
++		return NULL;
++	ret = k230_pdma_rust_prepare(&hwdesc->xfer, rx, width, burst,
++				    vchan->priority, vchan->dev_tout,
++				    vchan->dat_endian, src, dest, len);
++	if (ret) {
++		dev_err_ratelimited(vchan2dev(vchan),
++				    "PDMA descriptor rejected: %d\n", ret);
++		kfree(hwdesc);
++		return NULL;
++	}
+ 	return hwdesc;
+-
+-err_exit:
+-	kfree(hwdesc);
+-	return NULL;
+ }
+ 
+ static struct dma_async_tx_descriptor *
+@@ -597,6 +369,9 @@
+ 	dma_addr_t addr, src = 0, dst = 0;
+ 	int i = 0;
+ 
++	if (!sglen || (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM))
++		return NULL;
++
+ 	dev_vdbg(vchan2dev(vchan),
+ 		 ": prep_slave_sg: sgl: %p sglen: %ud flags: %#lx", sgl, sglen,
+ 		 flags);
+@@ -645,6 +420,7 @@
+ 							 &desc->xfer_list, list)
+ 					kfree(hwdesc);
+ 
++				atomic_dec(&vchan->descs_allocated);
+ 				kfree(desc);
+ 				dev_err(vchan2dev(vchan),
+ 					"dma_async_tx_descriptor: generate hwdesc failure\n");
+@@ -677,6 +453,10 @@
+ 	u32 num_periods;
+ 	dma_addr_t addr, src = 0, dst = 0;
+ 	int i = 0;
++
++	if (!period_len || !buf_len || buf_len > U32_MAX || buf_len % period_len ||
++	    (dir != DMA_MEM_TO_DEV && dir != DMA_DEV_TO_MEM))
++		return NULL;
+ 
+ 	desc = kzalloc(sizeof(struct k230_peridma_desc), GFP_NOWAIT);
+ 
+@@ -722,6 +502,7 @@
+ 							 &desc->xfer_list, list)
+ 					kfree(hwdesc);
+ 
++				atomic_dec(&vchan->descs_allocated);
+ 				kfree(desc);
+ 				dev_vdbg(
+ 					vchan2dev(vchan),
+@@ -751,8 +532,9 @@
+ 		dev_vdbg(vchan2dev(vchan),
+ 			 "%s release pchan %x\n",
+ 			 __func__, vchan->pchan->id);
+-		peridma_pchan_irq_disable(vchan->pchan);
++		peridma_pchan_set_enabled(vchan->pchan, false);
+ 		peridma_pchan_stop(vchan->pchan);
++		peridma_pchan_irq_clear(vchan->pchan);
+ 		free_pchan(vchan->pdev, vchan->pchan);
+ 		vchan->pchan = NULL;
+ 	} else
+@@ -859,78 +641,11 @@
+ 	return pchan;
+ }
+ 
+-static u32 *pdma_llt_cal(struct device *dev, struct k230_peridma_hwdesc *hwdesc,
+-			 u8 chn)
+-{
+-	int i;
+-	u32 list_num;
+-	struct pdma_llt_t *llt_list;
+-
+-	/* Guard against 32-bit address truncation in LLT entries */
+-	if (upper_32_bits(hwdesc->usr_pdma_chn_cfg.src_addr) ||
+-	    upper_32_bits(hwdesc->usr_pdma_chn_cfg.dst_addr)) {
+-		dev_err(dev,
+-			"pdma: address truncation! src=0x%llx dst=0x%llx\n",
+-			(u64)hwdesc->usr_pdma_chn_cfg.src_addr,
+-			(u64)hwdesc->usr_pdma_chn_cfg.dst_addr);
+-		return NULL;
+-	}
+-
+-	list_num =
+-		(hwdesc->usr_pdma_chn_cfg.line_size - 1) / PDMA_MAX_LINE_SIZE +
+-		1;
+-
+-	llt_list = g_pdma_llt_list[chn].llt_list_v;
+-	g_pdma_llt_list[chn].use = true;
+-
+-	for (i = 0; i < list_num; i++) {
+-		llt_list[i].src_addr =
+-			((u32)(uintptr_t)hwdesc->usr_pdma_chn_cfg.src_addr +
+-			 PDMA_MAX_LINE_SIZE * i);
+-		llt_list[i].dst_addr =
+-			((u32)(uintptr_t)hwdesc->usr_pdma_chn_cfg.dst_addr +
+-			 PDMA_MAX_LINE_SIZE * i);
+-
+-		//printk("===pdma_llt_cal src_addr:0x%llx,dst_addr:0x%llx,list_num:%d\n",
+-		//llt_list[i].src_addr,llt_list[i].dst_addr,list_num);
+-		if (i == list_num - 1) {
+-			llt_list[i].line_size =
+-				hwdesc->usr_pdma_chn_cfg.line_size %
+-				PDMA_MAX_LINE_SIZE;
+-			llt_list[i].next_llt_addr = 0;
+-		} else {
+-			llt_list[i].line_size = PDMA_MAX_LINE_SIZE;
+-			llt_list[i].next_llt_addr =
+-				(u32)(uintptr_t)(&llt_list[i + 1]);
+-		}
+-	}
+-
+-	return (u32 *)g_pdma_llt_list[chn].llt_list_p;
+-}
+-
+ static void configure_pchan(struct k230_peridma_pchan *pchan,
+ 			    struct k230_peridma_hwdesc *hwdesc)
+ {
+-	struct k230_peridma_dev *pdev = pchan->pdev;
+-	u32 ch_cfg;
+-	u32 *llt_addr;
+-
+-	if (unlikely(!peridma_pchan_is_idle(pchan))) {
+-		dev_err(vchan2dev(pchan->vchan), "pchan %d is non-idle!\n",
+-			pchan->id);
+-		return;
+-	}
+-
+-	hwdesc->usr_pdma_chn_cfg.ch = (enum pdma_ch_e)pchan->id;
+-	ch_cfg = *(u32 *)&hwdesc->usr_pdma_chn_cfg.pdma_ch_cfg;
+-	iowrite32(ch_cfg, pchan->ch_regs + CH_CFG);
+-	iowrite32(hwdesc->usr_pdma_chn_cfg.device,
+-		  pdev->base + 0x120 + pchan->id * 4);
+-	llt_addr = pdma_llt_cal(pdev->dev, hwdesc, pchan->id);
+-	if (WARN_ON(!llt_addr))
+-		return;
+-	iowrite32((u32)(uintptr_t)llt_addr,
+-		  pchan->ch_regs + CH_LLT_SADDR);
++	k230_pdma_rust_program(pchan->pdev->base, pchan->id, pchan->vchan->dev_sel,
++			       &hwdesc->xfer, pchan->llt, lower_32_bits(pchan->llt_dma));
+ }
+ 
+ static void peridma_vchan_start_first_queued(struct k230_peridma_vchan *vchan)
+@@ -992,7 +707,7 @@
+ 
+ 		peridma_pchan_irq_clear(vchan->pchan);
+ 		configure_pchan(vchan->pchan, desc->hwdesc);
+-		peridma_pchan_irq_enable(vchan->pchan);
++		peridma_pchan_set_enabled(vchan->pchan, true);
+ 		peridma_pchan_start(vchan->pchan);
+ 
+ 		return;
+@@ -1051,61 +766,25 @@
+ 	struct k230_peridma_desc *desc = NULL;
+ 	struct k230_peridma_hwdesc *hwdesc = NULL;
+ 	int i;
+-	u32 ch_id;
+-	u32 int_stat = 0;
+-
+-	int_stat = ioread32(priv->base + PDMA_INT_STAT);
++	u32 int_stat = k230_pdma_rust_irq(priv->base);
++
+ 	if (!int_stat)
+ 		return IRQ_NONE;
+ 
+-	/*
+-	 * Write every asserted bit back before looking at any of them.
+-	 *
+-	 * The status register is write-one-to-clear and all eight channels share
+-	 * one level-triggered line (PDMA_ALL_CHANNEL, TRM 2.5.1), so a latch
+-	 * left standing re-asserts the interrupt the instant this returns. Only
+-	 * the transfer-done bits used to be cleared, and only when one of them
+-	 * was set; a lone node, pause or device-timeout latch therefore locked
+-	 * the machine up in a loop with no chance to print why.
+-	 *
+-	 * Clearing up front also means a source that asserts again while the
+-	 * descriptor below is being advanced is not swallowed.
+-	 */
+-	iowrite32(int_stat, priv->base + PDMA_INT_STAT);
+-
+-	for (i = 0; i < CH_NUM; i++) {
+-		u32 ch_stat = int_stat & (PALL_INT << i);
+-
+-		if (!ch_stat)
+-			continue;
+-
+-		if (!(ch_stat & (PDONE_INT << i))) {
+-			/*
+-			 * Nothing finished, so there is no descriptor to
+-			 * advance. A device timeout means the peripheral stopped
+-			 * asserting DataReq for chx_dev_tout cycles and the
+-			 * transfer was stopped underneath us - a burst length or
+-			 * FIFO trigger level that does not suit the peripheral,
+-			 * a clock that is not running, pins that are not muxed.
+-			 * The stream sees it as an underrun; say what it really
+-			 * was so the two can be told apart.
+-			 */
+-			dev_warn_ratelimited(priv->dev,
+-					     "ch%d: status %#x without transfer done%s\n",
+-					     i, ch_stat,
+-					     (ch_stat & (PTOUT_INT << i)) ?
+-						     " (device timeout)" : "");
++	for (i = 0; i < priv->nr_channels; i++) {
++		u32 bits = k230_pdma_rust_events(int_stat, i);
++
++		if (!(bits & PDMA_EVENT_DONE)) {
++			if (bits & PDMA_EVENT_TIMEOUT)
++				dev_warn_ratelimited(priv->dev, "PDMA ch%d device timeout\n", i);
+ 			continue;
+ 		}
+-
+-		g_pdma_llt_list[i].use = false;
+-		ch_id = i;
+-		vchan = priv->pchan[ch_id].vchan;
++		vchan = READ_ONCE(priv->pchan[i].vchan);
+ 		if (vchan == NULL)
+ 			continue;
+ 
+ 		spin_lock(&vchan->vchan.lock);
+-		if (!vchan->desc) {
++		if (!vchan->desc || vchan->pchan != &priv->pchan[i]) {
+ 			/* Raced with terminate_all(); nothing left to advance. */
+ 			spin_unlock(&vchan->vchan.lock);
+ 			continue;
+@@ -1123,7 +802,7 @@
+ 			//hwdesc, hwdesc->last, hwdesc->ctl, hwdesc->cfg0, hwdesc->cfg1,
+ 			//hwdesc->dev_tout, hwdesc->dev_sel,
+ 			//hwdesc->src_addr, hwdesc->dst_addr);
+-			desc->remain -= hwdesc->usr_pdma_chn_cfg.line_size;
++			desc->remain -= le32_to_cpu(hwdesc->xfer.node[0]);
+ 			if (desc->remain == 0)
+ 				desc->remain = desc->buf_len;
+ 			if (hwdesc->last)
+@@ -1206,7 +885,7 @@
+ 		udelay(2);
+ 	} while (--timeout);
+ 
+-	peridma_pchan_irq_disable(vchan->pchan);
++	peridma_pchan_set_enabled(vchan->pchan, false);
+ 
+ 	vchan->is_paused = true;
+ 
+@@ -1223,7 +902,7 @@
+ 	spin_lock_irqsave(&vchan->vchan.lock, flags);
+ 
+ 	if (vchan->is_paused) {
+-		peridma_pchan_irq_enable(vchan->pchan);
++		peridma_pchan_set_enabled(vchan->pchan, true);
+ 		peridma_pchan_resume(vchan->pchan);
+ 	}
+ 
+@@ -1246,7 +925,7 @@
+ 		}
+ 
+ 		peridma_pchan_stop(vchan->pchan);
+-		peridma_pchan_irq_disable(vchan->pchan);
++		peridma_pchan_set_enabled(vchan->pchan, false);
+ 	}
+ 
+ 	vchan_free_chan_resources(&vchan->vchan);
+@@ -1301,17 +980,21 @@
+ 	struct k230_peridma_dev *priv = ofdma->of_dma_data;
+ 	struct k230_peridma_vchan *vchan;
+ 	struct dma_chan *chan;
+-	unsigned int priority = dma_spec->args[0];
+-	unsigned int dev_tout = dma_spec->args[1];
+-	unsigned int dat_endian = dma_spec->args[2];
+-	unsigned int dev_sel = dma_spec->args[3];
++	unsigned int priority, dev_tout, dat_endian, dev_sel;
++
++	if (dma_spec->args_count != 4)
++		return NULL;
++	priority = dma_spec->args[0];
++	dev_tout = dma_spec->args[1];
++	dat_endian = dma_spec->args[2];
++	dev_sel = dma_spec->args[3];
+ 
+ 	dev_vdbg(
+ 		priv->dev,
+ 		"%s: priority=%x, dev_tout=%x, dat_endian=%x, dev_sel=%x\n",
+ 		__func__, priority, dev_tout, dat_endian, dev_sel);
+ 
+-	if (dev_sel > (priv->nr_requests - 1))
++	if (dev_sel >= priv->nr_requests || priority > 15 || dev_tout > 0xfff || dat_endian > 3)
+ 		return NULL;
+ 
+ 	chan = dma_get_slave_channel(&(priv->vchan[dev_sel].vchan.chan));
+@@ -1345,6 +1028,10 @@
+ 	priv->base = devm_ioremap_resource(&pdev->dev, res);
+ 	if (IS_ERR(priv->base))
+ 		return PTR_ERR(priv->base);
++
++	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
+ 
+ 	priv->dev = &pdev->dev;
+ 	priv->slave.dev = &pdev->dev;
+@@ -1377,6 +1064,13 @@
+ 
+ 	for (i = 0; i < priv->nr_channels; i++) {
+ 		struct k230_peridma_pchan *pchan = &priv->pchan[i];
++
++		pchan->llt = dmam_alloc_coherent(priv->dev, sizeof_field(struct pdma_rust_transfer, node),
++						&pchan->llt_dma, GFP_KERNEL);
++		if (!pchan->llt)
++			return -ENOMEM;
++		if (!k230_dma_addr_in_ddr(pchan->llt_dma, sizeof_field(struct pdma_rust_transfer, node)))
++			return -ERANGE;
+ 
+ 		pchan->pdev = priv;
+ 		pchan->id = i;
+@@ -1449,7 +1143,7 @@
+ 	 * Initialize peridma controller
+ 	 */
+ 
+-	k230_peridma_hw_init(priv);
++	k230_pdma_rust_init(priv->base, priv->nr_channels);
+ 
+ 	ret = devm_request_irq(&pdev->dev, priv->irq, k230_peridma_interrupt, 0,
+ 			       dev_name(&pdev->dev), priv);
+@@ -1468,17 +1162,11 @@
+ 					 priv);
+ 	if (ret) {
+ 		dev_err(&pdev->dev, "of_dma_controller_register failed\n");
++		dma_async_device_unregister(&priv->slave);
+ 		goto err_clk_disable;
+ 	}
+ 
+-	for (i = 0; i < CH_NUM; i++) {
+-		g_pdma_llt_list[i].llt_list_v = dma_alloc_coherent(
+-			&pdev->dev, sizeof(struct pdma_llt_t),
+-			&g_pdma_llt_list[i].llt_list_p, GFP_KERNEL);
+-		g_pdma_llt_list[i].use = false;
+-		// printk("===========g_pdma_llt_list[%d].llt_list_p:0x%llx\n", i,
+-		//        g_pdma_llt_list[i].llt_list_p);
+-	}
++	dev_info(&pdev->dev, "K230 Rust PDMA configuration, LLT and IRQ active\n");
+ 
+ 	dev_vdbg(
+ 		&pdev->dev,
+@@ -1494,24 +1182,13 @@
+ 
+ static int k230_peridma_remove(struct platform_device *pdev)
+ {
+-	int i = 0;
+ 	struct k230_peridma_dev *priv = platform_get_drvdata(pdev);
+-
+-	for (i = 0; i < CH_NUM; i++) {
+-		dma_free_coherent(&pdev->dev, sizeof(struct pdma_llt_t),
+-				  g_pdma_llt_list[i].llt_list_v,
+-				  g_pdma_llt_list[i].llt_list_p);
+-		g_pdma_llt_list[i].llt_list_v = NULL;
+-	}
+-
+-	/* Disable IRQ so no more work is scheduled */
+-	disable_irq(priv->irq);
+ 
+ 	of_dma_controller_free(pdev->dev.of_node);
+ 	dma_async_device_unregister(&priv->slave);
+-
++	disable_irq(priv->irq);
++	k230_pdma_rust_init(priv->base, priv->nr_channels);
+ 	clk_disable_unprepare(priv->clk);
+-
+ 	return 0;
+ }
+ 
+--- a/drivers/dma/Makefile
++++ b/drivers/dma/Makefile
+@@ -82,9 +82,22 @@
+ obj-$(CONFIG_ST_FDMA) += st_fdma.o
+ obj-$(CONFIG_FSL_DPAA2_QDMA) += fsl-dpaa2-qdma/
+ obj-$(CONFIG_INTEL_LDMA) += lgm/
+-obj-$(CONFIG_K230_PERIDMA) += k230_peridma.o
++obj-$(CONFIG_K230_PERIDMA) += k230-pdma.o
+ 
+ obj-y += mediatek/
+ obj-y += qcom/
+ obj-y += ti/
+ obj-y += xilinx/
++
++k230-pdma-y := k230_peridma.o k230-pdma-rust.o
++targets += k230-pdma-rust.o
++
++quiet_cmd_k230_pdma_rust = RUSTC   $@
++      cmd_k230_pdma_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name=k230_pdma_rust --crate-type=lib --emit=obj --edition=2021 \
++	-C opt-level=2 -C panic=abort -C relocation-model=static \
++	-C code-model=medium -C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-pdma-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-pdma-rust.o: $(src)/k230-pdma-rust.rs $(src)/k230-pdma-rust.lds FORCE
++	$(call if_changed,k230_pdma_rust)
