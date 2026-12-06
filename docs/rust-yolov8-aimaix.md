@@ -117,6 +117,7 @@ for node in /sys/class/video4linux/video*; do echo "$node"; cat "$node/name"; do
 cat /sys/class/drm/card*-DSI-*/modes
 pidof isp_media_server
 k230-yolov8 screen-init 0
+k230-yolov8 camera-probe 2 3
 cd /root/app/object_detect_yolov8n
 k230-yolov8 live ./yolov8n_320.kmodel 2 0 30 /tmp/yolov8-run
 k230-yolov8 live ./yolov8n_320.kmodel 2 0 0

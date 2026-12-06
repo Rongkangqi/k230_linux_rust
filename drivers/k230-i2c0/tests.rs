@@ -1,29 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 use super::*;
-use std::{collections::VecDeque, vec::Vec};
+use std::{collections::VecDeque, vec, vec::Vec};
 
 #[derive(Default)]
 struct Model {
-    now: u64,
-    enable: u32,
     irq: u32,
-    active: bool,
-    no_ack: bool,
-    no_response: bool,
-    stuck_enabled: bool,
-    stalls: usize,
-    response: u8,
+    abort_source: u32,
     rx: VecDeque<u8>,
+    tx_level: u32,
     writes: Vec<(u32, u32)>,
+    reads: Vec<u32>,
 }
 
 impl RegisterIo for Model {
-    fn read(&mut self, offset: u32) -> Result<u32, i32> {
-        Ok(match offset {
-            IC_ENABLE | IC_ENABLE_STATUS => self.enable,
-            IC_RAW_INTR_STAT => self.irq,
-            IC_TX_ABRT_SOURCE => 1,
+    fn read(&mut self, register: u32) -> Result<u32, i32> {
+        self.reads.push(register);
+        Ok(match register {
+            IC_INTR_STAT => self.irq,
+            IC_TXFLR => self.tx_level,
+            IC_RXFLR => self.rx.len() as u32,
+            IC_TX_ABRT_SOURCE => self.abort_source,
             IC_CLR_TX_ABRT => {
+                self.abort_source = 0;
                 self.irq &= !TX_ABRT;
                 0
             }
@@ -31,148 +29,133 @@ impl RegisterIo for Model {
                 self.irq &= !STOP_DET;
                 0
             }
-            IC_CLR_INTR => {
-                self.irq = 0;
-                0
-            }
-            IC_STATUS => {
-                let mut status = 0;
-                if self.active {
-                    status |= MASTER_ACTIVITY;
-                }
-                if self.stalls == 0 {
-                    status |= TFNF;
-                }
-                if !self.rx.is_empty() {
-                    status |= RFNE;
-                }
-                self.stalls = self.stalls.saturating_sub(1);
-                status
-            }
             IC_DATA_CMD => u32::from(self.rx.pop_front().ok_or(-5)?),
             _ => 0,
         })
     }
-
-    fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
-        self.writes.push((offset, value));
-        match offset {
-            IC_ENABLE if value & ABORT != 0 => {
-                self.enable = ENABLE;
-                self.active = false;
-                self.rx.clear();
-            }
-            IC_ENABLE if value == ENABLE || !self.stuck_enabled => self.enable = value,
-            IC_DATA_CMD if self.no_ack => self.irq |= TX_ABRT,
-            IC_DATA_CMD => {
-                self.active = value & STOP == 0 || self.no_response;
-                if value & READ != 0 && !self.no_response {
-                    self.response += 1;
-                    self.rx.push_back(self.response);
-                }
-                if !self.active {
-                    self.irq |= STOP_DET;
-                }
-            }
-            _ => {}
-        }
+    fn write(&mut self, register: u32, value: u32) -> Result<(), i32> {
+        self.writes.push((register, value));
         Ok(())
     }
+}
 
-    fn now_ns(&mut self) -> u64 {
-        self.now
+struct Packet(bool, Vec<u8>);
+
+impl Messages for [Packet; 2] {
+    fn info(&self, index: usize) -> Option<MessageInfo> {
+        self.get(index).map(|p| MessageInfo {
+            read: p.0,
+            len: p.1.len(),
+        })
     }
-    fn pause(&mut self) {
-        self.now += 10_000;
+    fn output(&self, index: usize, offset: usize) -> Option<u8> {
+        self.get(index)?.1.get(offset).copied()
+    }
+    fn input(&mut self, index: usize, offset: usize, value: u8) -> bool {
+        let Some(byte) = self.get_mut(index).and_then(|item| item.1.get_mut(offset)) else {
+            return false;
+        };
+        *byte = value;
+        true
     }
 }
 
-impl Model {
-    fn commands(&self) -> Vec<u32> {
-        self.writes
-            .iter()
-            .filter_map(|&(reg, value)| (reg == IC_DATA_CMD).then_some(value))
-            .collect()
-    }
+fn messages() -> [Packet; 2] {
+    [Packet(false, vec![0x03, 0xf0]), Packet(true, vec![0; 2])]
 }
 
 #[test]
-fn repeated_start_leaves_stop_only_on_final_read() {
+fn irq_fills_commands_and_stop_drains_final_rx() {
     let mut model = Model {
-        response: 0x1f,
+        irq: TX_EMPTY,
         ..Model::default()
     };
-    let mut value = [0; 3];
-    Master::transaction(&mut model, 0x7e, 2, 100_000, |bus| {
-        bus.write_message(&[3, 0xf0], false, false)?;
-        bus.read_message(&mut value, true, true)
-    })
-    .unwrap();
-    assert_eq!(value, [0x20, 0x21, 0x22]);
+    let mut msgs = messages();
+    let mut transfer = Transfer::new(8, 8);
+    assert_eq!(transfer.interrupt(&mut model, &mut msgs), Event::InProgress);
     assert_eq!(
-        model.commands(),
-        [3, 0xf0, READ | RESTART, READ, READ | STOP]
+        model.writes,
+        [
+            (IC_DATA_CMD, 3),
+            (IC_DATA_CMD, 0xf0),
+            (IC_DATA_CMD, READ | RESTART),
+            (IC_DATA_CMD, READ | STOP),
+            (IC_INTR_MASK, EVENTS)
+        ]
     );
-    assert!(model.writes.contains(&(IC_TAR, 0x7e)));
-    assert_eq!(model.enable, 0);
-}
-
-#[test]
-fn write_and_fifo_backpressure() {
-    let mut model = Model {
-        stalls: 3,
-        ..Model::default()
-    };
-    Master::transaction(&mut model, 0x7e, 1, 100_000, |bus| {
-        bus.write_message(&[0x03, 0xfe, 0x00], false, true)
-    })
-    .unwrap();
-    assert_eq!(model.commands(), [0x03, 0xfe, STOP]);
-    assert_eq!(model.now, 30_000);
-}
-
-#[test]
-fn address_nack_keeps_abort_source() {
-    let mut model = Model {
-        no_ack: true,
-        ..Model::default()
-    };
-    let err = Master::transaction(&mut model, 0x37, 1, 100_000, |bus| {
-        bus.write_message(&[3], false, true)
-    });
-    assert_eq!(err, Err(Error::Abort(1)));
-    assert_eq!(model.enable, 0);
-}
-
-#[test]
-fn transfer_timeout_aborts_and_disables() {
-    let mut model = Model {
-        no_response: true,
-        ..Model::default()
-    };
+    model.irq = RX_FULL | STOP_DET;
+    model.rx.extend([0x20, 0x93]);
     assert_eq!(
-        Master::transaction(&mut model, 0x7e, 1, 20_000, |bus| {
-            bus.read_message(&mut [0], false, true)
-        }),
-        Err(Error::Timeout)
+        transfer.interrupt(&mut model, &mut msgs),
+        Event::Finished(Ok(()))
     );
-    assert!(model
-        .writes
-        .ends_with(&[(IC_ENABLE, ENABLE | ABORT), (IC_ENABLE, 0)]));
-    assert_eq!(model.enable, 0);
+    assert_eq!(msgs[1].1, [0x20, 0x93]);
+    assert_eq!(model.irq, RX_FULL);
 }
 
 #[test]
-fn cleanup_has_its_own_timeout() {
+fn rx_interrupt_releases_backpressure_with_tx_masked() {
     let mut model = Model {
-        stuck_enabled: true,
+        irq: TX_EMPTY,
         ..Model::default()
     };
+    let mut msgs = messages();
+    let mut transfer = Transfer::new(8, 1);
+    assert_eq!(transfer.interrupt(&mut model, &mut msgs), Event::InProgress);
+    assert_eq!(model.writes.last(), Some(&(IC_INTR_MASK, EVENTS)));
+    model.irq = RX_FULL;
+    model.rx.push_back(0x20);
+    assert_eq!(transfer.interrupt(&mut model, &mut msgs), Event::InProgress);
+    assert_eq!(model.writes.last(), Some(&(IC_DATA_CMD, READ | STOP)));
+    model.irq = STOP_DET | RX_FULL;
+    model.rx.push_back(0x93);
     assert_eq!(
-        Master::transaction(&mut model, 0x7e, 1, 20_000, |bus| {
-            bus.write_message(&[3], false, true)
-        }),
-        Err(Error::Timeout)
+        transfer.interrupt(&mut model, &mut msgs),
+        Event::Finished(Ok(()))
     );
-    assert_eq!(model.now, CLEANUP_NS);
+}
+
+#[test]
+fn tx_level_limits_commands_written_by_one_irq() {
+    let mut model = Model {
+        irq: TX_EMPTY,
+        tx_level: 7,
+        ..Model::default()
+    };
+    let mut transfer = Transfer::new(8, 8);
+    assert_eq!(
+        transfer.interrupt(&mut model, &mut messages()),
+        Event::InProgress
+    );
+    assert_eq!(model.writes, [(IC_DATA_CMD, 3)]);
+}
+
+#[test]
+fn abort_takes_priority_over_stop_and_reads_source_before_clear() {
+    let mut model = Model {
+        irq: TX_ABRT | STOP_DET,
+        abort_source: 1,
+        ..Model::default()
+    };
+    let event = Transfer::new(8, 8).interrupt(&mut model, &mut messages());
+    assert_eq!(event, Event::Finished(Err(Error::Abort(1))));
+    assert_eq!(
+        model.reads,
+        [IC_INTR_STAT, IC_TX_ABRT_SOURCE, IC_CLR_TX_ABRT]
+    );
+}
+
+#[test]
+fn shared_irq_and_premature_stop_are_distinct() {
+    let mut model = Model::default();
+    let mut transfer = Transfer::new(8, 8);
+    assert_eq!(
+        transfer.interrupt(&mut model, &mut messages()),
+        Event::Unclaimed
+    );
+    model.irq = STOP_DET;
+    assert_eq!(
+        transfer.interrupt(&mut model, &mut messages()),
+        Event::Finished(Err(Error::Incomplete))
+    );
 }

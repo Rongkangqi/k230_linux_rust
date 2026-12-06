@@ -37,6 +37,10 @@ fn run() -> AppResult<()> {
         #[cfg(feature = "board")]
         Some("screen-init") if args.len() == 2 => board::screen_init(args[1].parse()?)?,
         #[cfg(feature = "board")]
+        Some("camera-probe") if args.len() == 3 => {
+            board::camera_probe(args[1].parse()?, args[2].parse()?)?
+        }
+        #[cfg(feature = "board")]
         Some("still-rgb") => board::still(&args[1..])?,
         None | Some("--help") | Some("-h") => {
             println!(
@@ -46,6 +50,7 @@ fn run() -> AppResult<()> {
             {
                 println!("live <model.kmodel> <video-number> <drm-card-number> <frames:0=continuous> [record-dir]");
                 println!("screen-init <drm-card-number>");
+                println!("camera-probe <video-number> <frames>");
                 println!("still-rgb <model.kmodel> <rgb-planar-640x360.raw> [tensor.f32]");
             }
         }

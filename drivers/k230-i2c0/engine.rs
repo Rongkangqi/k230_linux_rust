@@ -1,211 +1,204 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-
-const IC_TAR: u32 = 0x04;
+pub const IC_TAR: u32 = 0x04;
 const IC_DATA_CMD: u32 = 0x10;
-const IC_INTR_MASK: u32 = 0x30;
-const IC_RAW_INTR_STAT: u32 = 0x34;
-const IC_CLR_INTR: u32 = 0x40;
+const IC_INTR_STAT: u32 = 0x2c;
+pub const IC_INTR_MASK: u32 = 0x30;
+pub const IC_CLR_INTR: u32 = 0x40;
 const IC_CLR_TX_ABRT: u32 = 0x54;
 const IC_CLR_STOP_DET: u32 = 0x60;
-const IC_ENABLE: u32 = 0x6c;
-const IC_STATUS: u32 = 0x70;
+pub const IC_ENABLE: u32 = 0x6c;
+const IC_TXFLR: u32 = 0x74;
+const IC_RXFLR: u32 = 0x78;
 const IC_TX_ABRT_SOURCE: u32 = 0x80;
-const IC_ENABLE_STATUS: u32 = 0x9c;
 
-const ENABLE: u32 = 1;
-const ABORT: u32 = 1 << 1;
-const TFNF: u32 = 1 << 1;
-const RFNE: u32 = 1 << 3;
-const MASTER_ACTIVITY: u32 = 1 << 5;
-const TX_ABRT: u32 = 1 << 6;
 const FIFO_ERROR: u32 = (1 << 0) | (1 << 1) | (1 << 3);
+const RX_FULL: u32 = 1 << 2;
+const TX_EMPTY: u32 = 1 << 4;
+const TX_ABRT: u32 = 1 << 6;
 const STOP_DET: u32 = 1 << 9;
+const EVENTS: u32 = FIFO_ERROR | RX_FULL | TX_ABRT | STOP_DET;
+pub const INITIAL_MASK: u32 = EVENTS | TX_EMPTY;
 const READ: u32 = 1 << 8;
 const STOP: u32 = 1 << 9;
 const RESTART: u32 = 1 << 10;
-const CLEANUP_NS: u64 = 25_000_000;
 
 pub trait RegisterIo {
     fn read(&mut self, register: u32) -> Result<u32, i32>;
     fn write(&mut self, register: u32, value: u32) -> Result<(), i32>;
-    fn now_ns(&mut self) -> u64;
-    fn pause(&mut self);
+}
+
+#[derive(Clone, Copy)]
+pub struct MessageInfo {
+    pub len: usize,
+    pub read: bool,
+}
+
+pub trait Messages {
+    fn info(&self, index: usize) -> Option<MessageInfo>;
+    fn output(&self, index: usize, offset: usize) -> Option<u8>;
+    fn input(&mut self, index: usize, offset: usize, value: u8) -> bool;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Io(i32),
-    Timeout,
     Abort(u32),
     Fifo,
+    Incomplete,
 }
 
 impl From<i32> for Error {
-    fn from(value: i32) -> Self {
-        Self::Io(value)
+    fn from(code: i32) -> Self {
+        Self::Io(code)
     }
 }
 
-pub struct Master<'a, I> {
-    io: &'a mut I,
-    deadline: u64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Unclaimed,
+    InProgress,
+    Finished(Result<(), Error>),
+}
+
+pub struct Transfer {
+    tx_index: usize,
+    tx_offset: usize,
+    rx_index: usize,
+    rx_offset: usize,
+    reads_pending: usize,
+    tx_depth: usize,
     rx_depth: usize,
+    mask: u32,
 }
 
-impl<'a, I: RegisterIo> Master<'a, I> {
-    /// The caller owns the bus and has applied clock/timing and 7-bit master
-    /// configuration. Each message after the first requests a repeated START.
-    pub fn transaction(
-        io: &'a mut I,
-        address: u16,
-        rx_depth: usize,
-        timeout_ns: u64,
-        messages: impl FnOnce(&mut Self) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let deadline = io.now_ns().saturating_add(timeout_ns);
-        let mut master = Self {
-            io,
-            deadline,
+impl Transfer {
+    pub fn new(tx_depth: usize, rx_depth: usize) -> Self {
+        Self {
+            tx_index: 0,
+            tx_offset: 0,
+            rx_index: 0,
+            rx_offset: 0,
+            reads_pending: 0,
+            tx_depth,
             rx_depth,
-        };
-        let transfer = (|| {
-            master.prepare(address)?;
-            messages(&mut master)?;
-            master.wait(IC_RAW_INTR_STAT, STOP_DET, true)?;
-            master.io.read(IC_CLR_STOP_DET)?;
-            master.wait(IC_STATUS, MASTER_ACTIVITY, false)?;
-            Ok(())
-        })();
-
-        master.finish(transfer.is_err())?;
-        transfer
-    }
-
-    fn prepare(&mut self, address: u16) -> Result<(), Error> {
-        self.io.write(IC_ENABLE, 0)?;
-        self.wait_without_irq(IC_ENABLE_STATUS, ENABLE, false, self.deadline)?;
-        self.io.write(IC_INTR_MASK, 0)?;
-        self.io.read(IC_CLR_INTR)?;
-        self.io.write(IC_TAR, u32::from(address))?;
-        self.io.write(IC_ENABLE, ENABLE)?;
-        self.wait(IC_ENABLE_STATUS, ENABLE, true)
-    }
-
-    pub fn write_message(&mut self, bytes: &[u8], restart: bool, last: bool) -> Result<(), Error> {
-        for (index, byte) in bytes.iter().enumerate() {
-            self.wait(IC_STATUS, TFNF, true)?;
-            let flags = command_flags(index, bytes.len(), restart, last);
-            self.io.write(IC_DATA_CMD, u32::from(*byte) | flags)?;
+            mask: INITIAL_MASK,
         }
-        Ok(())
     }
 
-    pub fn read_message(
+    pub fn interrupt(&mut self, io: &mut impl RegisterIo, msgs: &mut impl Messages) -> Event {
+        match self.handle(io, msgs) {
+            Ok(event) => event,
+            Err(error) => Event::Finished(Err(error)),
+        }
+    }
+
+    fn handle(
         &mut self,
-        bytes: &mut [u8],
-        restart: bool,
-        last: bool,
-    ) -> Result<(), Error> {
-        let len = bytes.len();
-        let mut queued = 0;
-        for (received, byte) in bytes.iter_mut().enumerate() {
-            while queued < len && queued - received < self.rx_depth {
-                self.check_interrupt()?;
-                if self.io.read(IC_STATUS)? & TFNF == 0 {
-                    break;
-                }
-                let flags = command_flags(queued, len, restart, last);
-                self.io.write(IC_DATA_CMD, READ | flags)?;
-                queued += 1;
-            }
-            // If TX was full before any new read could be queued, draining RX
-            // cannot make progress. Retry after the transmitter has room.
-            if queued == received {
-                self.wait(IC_STATUS, TFNF, true)?;
-                let flags = command_flags(queued, len, restart, last);
-                self.io.write(IC_DATA_CMD, READ | flags)?;
-                queued += 1;
-            }
-            self.wait(IC_STATUS, RFNE, true)?;
-            *byte = self.io.read(IC_DATA_CMD)? as u8;
+        io: &mut impl RegisterIo,
+        msgs: &mut impl Messages,
+    ) -> Result<Event, Error> {
+        // Use masked status to identify our source on a shared Linux IRQ.
+        let status = io.read(IC_INTR_STAT)? & self.mask;
+        if status == 0 {
+            return Ok(Event::Unclaimed);
         }
-        Ok(())
-    }
-
-    fn finish(&mut self, failed: bool) -> Result<(), Error> {
-        let deadline = self.io.now_ns().saturating_add(CLEANUP_NS);
-        let mut abort = Ok(());
-        if failed
-            && self.io.read(IC_ENABLE_STATUS)? & ENABLE != 0
-            && self.io.read(IC_STATUS)? & MASTER_ACTIVITY != 0
-        {
-            abort = self
-                .io
-                .write(IC_ENABLE, ENABLE | ABORT)
-                .map_err(Error::from)
-                .and_then(|()| self.wait_without_irq(IC_ENABLE, ABORT, false, deadline));
-        }
-        // Still try to disable the block if ABORT did not complete.
-        self.io.write(IC_ENABLE, 0)?;
-        self.wait_without_irq(IC_ENABLE_STATUS, ENABLE, false, deadline)?;
-        self.io.read(IC_CLR_INTR)?;
-        abort
-    }
-
-    fn check_interrupt(&mut self) -> Result<(), Error> {
-        let raw = self.io.read(IC_RAW_INTR_STAT)?;
-        if raw & TX_ABRT != 0 {
-            let source = self.io.read(IC_TX_ABRT_SOURCE)?;
-            self.io.read(IC_CLR_TX_ABRT)?;
+        if status & TX_ABRT != 0 {
+            let source = io.read(IC_TX_ABRT_SOURCE)?;
+            io.read(IC_CLR_TX_ABRT)?;
             return Err(Error::Abort(source));
         }
-        if raw & FIFO_ERROR != 0 {
+        if status & FIFO_ERROR != 0 {
             return Err(Error::Fifo);
         }
-        if self.io.now_ns() >= self.deadline {
-            return Err(Error::Timeout);
+
+        let received = self.drain_rx(io, msgs)?;
+        if status & STOP_DET != 0 {
+            io.read(IC_CLR_STOP_DET)?;
+            if msgs.info(self.tx_index).is_some() || self.reads_pending != 0 {
+                return Err(Error::Incomplete);
+            }
+            return Ok(Event::Finished(Ok(())));
+        }
+
+        // RX frees credits. Keep TX_EMPTY masked when only RX can make progress.
+        if status & TX_EMPTY != 0 || received {
+            self.fill_tx(io, msgs)?;
+        }
+        let can_queue = msgs
+            .info(self.tx_index)
+            .is_some_and(|info| !info.read || self.reads_pending < self.rx_depth);
+        let mask = if can_queue { INITIAL_MASK } else { EVENTS };
+        if self.mask != mask {
+            io.write(IC_INTR_MASK, mask)?;
+            self.mask = mask;
+        }
+        Ok(Event::InProgress)
+    }
+
+    fn drain_rx(
+        &mut self,
+        io: &mut impl RegisterIo,
+        msgs: &mut impl Messages,
+    ) -> Result<bool, Error> {
+        let available = io.read(IC_RXFLR)? as usize;
+        if available > self.reads_pending {
+            return Err(Error::Fifo);
+        }
+        for _ in 0..available {
+            let info = loop {
+                let info = msgs.info(self.rx_index).ok_or(Error::Incomplete)?;
+                if info.read {
+                    break info;
+                }
+                self.rx_index += 1;
+            };
+            let value = io.read(IC_DATA_CMD)? as u8;
+            if !msgs.input(self.rx_index, self.rx_offset, value) {
+                return Err(Error::Incomplete);
+            }
+            self.reads_pending -= 1;
+            self.rx_offset += 1;
+            if self.rx_offset == info.len {
+                self.rx_offset = 0;
+                self.rx_index += 1;
+            }
+        }
+        Ok(available != 0)
+    }
+
+    fn fill_tx(&mut self, io: &mut impl RegisterIo, msgs: &impl Messages) -> Result<(), Error> {
+        let room = self.tx_depth.saturating_sub(io.read(IC_TXFLR)? as usize);
+        for _ in 0..room {
+            let Some(info) = msgs.info(self.tx_index) else {
+                break;
+            };
+            let mut command = if info.read {
+                if self.reads_pending == self.rx_depth {
+                    break;
+                }
+                self.reads_pending += 1;
+                READ
+            } else {
+                u32::from(
+                    msgs.output(self.tx_index, self.tx_offset)
+                        .ok_or(Error::Incomplete)?,
+                )
+            };
+            if self.tx_index != 0 && self.tx_offset == 0 {
+                command |= RESTART;
+            }
+            self.tx_offset += 1;
+            if self.tx_offset == info.len {
+                self.tx_offset = 0;
+                self.tx_index += 1;
+                if msgs.info(self.tx_index).is_none() {
+                    command |= STOP;
+                }
+            }
+            io.write(IC_DATA_CMD, command)?;
         }
         Ok(())
     }
-
-    fn wait(&mut self, register: u32, mask: u32, set: bool) -> Result<(), Error> {
-        loop {
-            self.check_interrupt()?;
-            if (self.io.read(register)? & mask != 0) == set {
-                return Ok(());
-            }
-            self.io.pause();
-        }
-    }
-
-    fn wait_without_irq(
-        &mut self,
-        register: u32,
-        mask: u32,
-        set: bool,
-        deadline: u64,
-    ) -> Result<(), Error> {
-        loop {
-            if (self.io.read(register)? & mask != 0) == set {
-                return Ok(());
-            }
-            if self.io.now_ns() >= deadline {
-                return Err(Error::Timeout);
-            }
-            self.io.pause();
-        }
-    }
-}
-
-fn command_flags(index: usize, len: usize, restart: bool, last: bool) -> u32 {
-    let mut flags = 0;
-    if index == 0 && restart {
-        flags |= RESTART;
-    }
-    if index + 1 == len && last {
-        flags |= STOP;
-    }
-    flags
 }
 
 #[cfg(test)]

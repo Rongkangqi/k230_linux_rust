@@ -1,31 +1,29 @@
 --- a/drivers/i2c/busses/i2c-designware-master.c
 +++ b/drivers/i2c/busses/i2c-designware-master.c
-@@ -16,7 +16,10 @@
- #include <linux/i2c.h>
+@@ -17,6 +17,7 @@
  #include <linux/interrupt.h>
  #include <linux/io.h>
-+#include <linux/jiffies.h>
-+#include <linux/ktime.h>
  #include <linux/module.h>
 +#include <linux/of.h>
  #include <linux/pinctrl/consumer.h>
  #include <linux/pm_runtime.h>
  #include <linux/regmap.h>
-@@ -742,6 +745,82 @@
+@@ -742,6 +743,113 @@
  	.functionality = i2c_dw_func,
  };
  
 +/*
-+ * K230 I2C0 uses the same platform, regmap and timing setup. The Rust object
-+ * implements the master transaction and owns the controller for this call.
++ * The platform driver's synchronous/regmap lifetime stays in Linux. Only
++ * the Rust engine queues FIFO commands and consumes received data.
 + */
 +extern int k230_i2c_rust_xfer(struct dw_i2c_dev *dev, const struct i2c_msg *msgs,
-+			     int num, u32 rx_depth, u64 timeout_ns);
++			     int num, u32 tx_depth, u32 rx_depth, unsigned long timeout);
++extern int k230_i2c_rust_irq(struct dw_i2c_dev *dev, void *state);
 +
 +int k230_i2c_reg_read(struct dw_i2c_dev *dev, u32 reg, u32 *value);
 +int k230_i2c_reg_write(struct dw_i2c_dev *dev, u32 reg, u32 value);
-+u64 k230_i2c_time_ns(void);
-+void k230_i2c_pause(void);
++int k230_i2c_arm_wait(struct dw_i2c_dev *dev, void *state, u32 mask,
++		     unsigned long timeout);
 +
 +int k230_i2c_reg_read(struct dw_i2c_dev *dev, u32 reg, u32 *value)
 +{
@@ -37,14 +35,45 @@
 +	return regmap_write(dev->map, reg, value);
 +}
 +
-+u64 k230_i2c_time_ns(void)
++static irqreturn_t k230_i2c_isr(int irq, void *data)
 +{
-+	return ktime_get_ns();
++	struct dw_i2c_dev *dev = data;
++	void *state = smp_load_acquire(&dev->k230_rust_state);
++	int action;
++
++	if (!state)
++		return IRQ_NONE;
++
++	action = k230_i2c_rust_irq(dev, state);
++	if (!action)
++		return IRQ_NONE;
++	if (action == 2) {
++		regmap_write(dev->map, DW_IC_INTR_MASK, 0);
++		complete(&dev->cmd_complete);
++	}
++	return IRQ_HANDLED;
 +}
 +
-+void k230_i2c_pause(void)
++int k230_i2c_arm_wait(struct dw_i2c_dev *dev, void *state, u32 mask,
++		     unsigned long timeout)
 +{
-+	usleep_range(10, 30);
++	int ret;
++
++	reinit_completion(&dev->cmd_complete);
++	smp_store_release(&dev->k230_rust_state, state);
++	ret = regmap_write(dev->map, DW_IC_INTR_MASK, mask);
++	if (!ret && !wait_for_completion_timeout(&dev->cmd_complete, timeout))
++		ret = -ETIMEDOUT;
++
++	/*
++	 * Stop admitting handlers and join any that already took the pointer.
++	 * They can update IC_INTR_MASK, so apply the final mask after the join.
++	 */
++	smp_store_release(&dev->k230_rust_state, NULL);
++	regmap_write(dev->map, DW_IC_INTR_MASK, 0);
++	synchronize_irq(dev->irq);
++	regmap_write(dev->map, DW_IC_INTR_MASK, 0);
++	return ret;
 +}
 +
 +static int k230_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs, int num)
@@ -61,16 +90,15 @@
 +		goto put_pm;
 +
 +	ret = i2c_dw_wait_bus_not_busy(dev);
-+	if (ret) {
-+		i2c_dw_release_lock(dev);
-+		goto put_pm;
++	if (!ret) {
++		__i2c_dw_disable(dev);
++		ret = k230_i2c_rust_xfer(dev, msgs, num, dev->tx_fifo_depth,
++					dev->rx_fifo_depth, adap->timeout);
++		__i2c_dw_disable(dev);
 +	}
-+
-+	ret = k230_i2c_rust_xfer(dev, msgs, num, dev->rx_fifo_depth,
-+				jiffies_to_nsecs(adap->timeout));
 +	i2c_dw_release_lock(dev);
 +	if (ret == -ETIMEDOUT) {
-+		dev_warn_ratelimited(dev->dev, "Rust I2C transfer timed out\n");
++		dev_warn_ratelimited(dev->dev, "Rust I2C IRQ transfer timed out\n");
 +		i2c_recover_bus(adap);
 +		i2c_dw_init_master(dev);
 +	}
@@ -94,7 +122,7 @@
  static const struct i2c_adapter_quirks i2c_dw_quirks = {
  	.flags = I2C_AQ_NO_ZERO_LEN,
  };
-@@ -983,6 +1062,7 @@
+@@ -983,6 +1091,7 @@
  	struct i2c_adapter *adap = &dev->adapter;
  	unsigned long irq_flags;
  	unsigned int ic_con;
@@ -102,14 +130,14 @@
  	int ret;
  
  	init_completion(&dev->cmd_complete);
-@@ -1025,10 +1105,11 @@
+@@ -1025,10 +1134,11 @@
  	if (ret)
  		return ret;
  
 -	snprintf(adap->name, sizeof(adap->name),
 -		 "Synopsys DesignWare I2C adapter");
 +	rust_master = of_device_is_compatible(dev->dev->of_node, "canaan,k230-i2c-rust");
-+	strscpy(adap->name, rust_master ? "K230 Rust DesignWare I2C" :
++	strscpy(adap->name, rust_master ? "K230 Rust DesignWare I2C (IRQ)" :
 +		"Synopsys DesignWare I2C adapter", sizeof(adap->name));
  	adap->retries = 3;
 -	adap->algo = &i2c_dw_algo;
@@ -117,35 +145,42 @@
  	adap->quirks = &i2c_dw_quirks;
  	adap->dev.parent = dev->dev;
  	i2c_set_adapdata(adap, dev);
-@@ -1049,12 +1130,13 @@
+@@ -1049,11 +1159,11 @@
  	regmap_write(dev->map, DW_IC_INTR_MASK, 0);
  	i2c_dw_release_lock(dev);
  
 -	ret = devm_request_irq(dev->dev, dev->irq, i2c_dw_isr, irq_flags,
 -			       dev_name(dev->dev), dev);
--	if (ret) {
++	ret = devm_request_irq(dev->dev, dev->irq,
++			       rust_master ? k230_i2c_isr : i2c_dw_isr,
++			       irq_flags, dev_name(dev->dev), dev);
+ 	if (ret) {
 -		dev_err(dev->dev, "failure requesting irq %i: %d\n",
 -			dev->irq, ret);
--		return ret;
-+	if (!rust_master) {
-+		ret = devm_request_irq(dev->dev, dev->irq, i2c_dw_isr, irq_flags,
-+				       dev_name(dev->dev), dev);
-+		if (ret) {
-+			dev_err(dev->dev, "failure requesting irq %i: %d\n", dev->irq, ret);
-+			return ret;
-+		}
++		dev_err(dev->dev, "failure requesting irq %i: %d\n", dev->irq, ret);
+ 		return ret;
  	}
  
- 	ret = i2c_dw_init_recovery_info(dev);
-@@ -1071,6 +1153,8 @@
+@@ -1071,6 +1181,9 @@
  	ret = i2c_add_numbered_adapter(adap);
  	if (ret)
  		dev_err(dev->dev, "failure adding adapter: %d\n", ret);
 +	else if (rust_master)
-+		dev_info(dev->dev, "Rust polling master registered as i2c-%d\n", adap->nr);
++		dev_info(dev->dev, "Rust IRQ master registered as i2c-%d (Linux IRQ %d)\n",
++			 adap->nr, dev->irq);
  	pm_runtime_put_noidle(dev->dev);
  
  	return ret;
+--- a/drivers/i2c/busses/i2c-designware-core.h
++++ b/drivers/i2c/busses/i2c-designware-core.h
+@@ -253,6 +253,7 @@
+ 	void __iomem		*base;
+ 	void __iomem		*ext;
+ 	struct completion	cmd_complete;
++	void			*k230_rust_state;
+ 	struct clk		*clk;
+ 	struct clk		*pclk;
+ 	struct reset_control	*rst;
 --- a/drivers/i2c/busses/Makefile
 +++ b/drivers/i2c/busses/Makefile
 @@ -54,6 +54,21 @@

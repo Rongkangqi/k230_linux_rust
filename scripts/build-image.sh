@@ -61,8 +61,8 @@ bash "$repo/scripts/build-app.sh" "$sdk"
 make -j"$jobs"
 images="$sdk/output/$conf/images"
 if ! grep -aFq 'canaan,k230-i2c-rust' "$images/k230-canmv-dongshanpi-lpddr4.dtb" ||
-   ! grep -Eq '[[:space:]]k230_i2c_rust_xfer$' "$sdk/output/$conf/build"/linux-*/System.map; then
-    echo "The built kernel or DTB lacks Rust I2C0. Use a fresh SDK build or rebuild its kernel from the prepared patches." >&2
+   ! grep -Eq '[[:space:]]k230_i2c_rust_irq$' "$sdk/output/$conf/build"/linux-*/System.map; then
+    echo "The built kernel or DTB lacks IRQ-driven Rust I2C0. Use a fresh SDK build or rebuild its kernel from the prepared patches." >&2
     exit 2
 fi
 cd "$images"

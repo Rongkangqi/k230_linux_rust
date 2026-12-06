@@ -28,23 +28,39 @@ struct Info {
 static volatile std::sig_atomic_t interrupted;
 static void halt(int) { interrupted = 1; }
 
-struct Device {
-    v4l2_drm_context camera{};
-    bool camera_ready = false;
+struct Camera {
+    v4l2_drm_context context{};
+    bool ready = false;
+    size_t frame_size = 0;
+
+    void open(unsigned video, unsigned width, unsigned height);
+    int capture(uint8_t *pixels, size_t size);
+    ~Camera() {
+        if (ready)
+            v4l2_drm_stop(&context);
+    }
+};
+
+struct DisplayOutput {
     struct display *screen = nullptr;
     struct display_buffer *pages[2]{};
     unsigned page = 0;
+
+    void open(unsigned card);
+    int present(const uint32_t *pixels, size_t count);
+    ~DisplayOutput() {
+        if (screen)
+            display_exit(screen);
+    }
+};
+
+struct Device {
+    DisplayOutput output;
+    Camera camera;
     interpreter model;
     runtime_tensor camera_tensor, input_tensor, output_tensor;
     std::unique_ptr<ai2d_builder> resize;
     size_t capture_size = 0, output_count = 0;
-
-    ~Device() {
-        if (camera_ready)
-            v4l2_drm_stop(&camera);
-        if (screen)
-            display_exit(screen);
-    }
 };
 
 template <typename T> static T checked(nncase::result<T> value, const char *stage) {
@@ -107,42 +123,10 @@ extern "C" Device *k230_open(const char *path, unsigned video, unsigned card,
         if (!live)
             return device.release();
 
-        device->screen = display_init(card);
-        if (!device->screen)
-            throw std::runtime_error("DRM display_init");
-        auto *plane = display_get_plane(device->screen, DRM_FORMAT_ARGB8888);
-        if (!plane)
-            throw std::runtime_error("no free ARGB8888 DRM plane");
-        for (auto &page : device->pages) {
-            page = display_allocate_buffer(plane, device->screen->width, device->screen->height);
-            if (!page || !page->map)
-                throw std::runtime_error("DRM buffer allocation");
-        }
-        auto &camera = device->camera;
-        v4l2_drm_default_context(&camera);
-        camera.device = video;
-        camera.width = width;
-        camera.height = height;
-        camera.display = false;
-        camera.buffer_num = 3;
-        camera.video_format = v4l2_fourcc('B', 'G', '3', 'P');
-        if (v4l2_drm_setup(&camera, 1, nullptr))
-            throw std::runtime_error("V4L2 setup (check isp_media_server and video number)");
-        device->camera_ready = true;
-        v4l2_format format_now{};
-        format_now.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-        if (ioctl(camera.video_fd, VIDIOC_G_FMT, &format_now) < 0 ||
-            format_now.fmt.pix.width != width || format_now.fmt.pix.height != height ||
-            format_now.fmt.pix.pixelformat != camera.video_format ||
-            format_now.fmt.pix.sizeimage < device->capture_size)
-            throw std::runtime_error("ISP did not negotiate the requested BG3P format");
-        const unsigned stride = format_now.fmt.pix.bytesperline;
-        if (stride != 0 && stride != width && stride != width * 3)
-            throw std::runtime_error("padded BG3P rows are unsupported");
-        if (v4l2_drm_start(&camera))
-            throw std::runtime_error("V4L2 stream-on");
-        info->screen_width = device->screen->width;
-        info->screen_height = device->screen->height;
+        device->output.open(card);
+        device->camera.open(video, width, height);
+        info->screen_width = device->output.screen->width;
+        info->screen_height = device->output.screen->height;
         interrupted = 0;
         std::signal(SIGINT, halt);
         std::signal(SIGTERM, halt);
@@ -155,10 +139,51 @@ extern "C" Device *k230_open(const char *path, unsigned video, unsigned card,
     }
 }
 
-extern "C" int k230_capture(Device *device, uint8_t *pixels, size_t size) {
-    if (size != device->capture_size)
+void Camera::open(unsigned video, unsigned width, unsigned height) {
+    auto &camera = context;
+    frame_size = size_t(width) * height * 3;
+    v4l2_drm_default_context(&camera);
+    camera.device = video;
+    camera.width = width;
+    camera.height = height;
+    camera.display = false;
+    camera.buffer_num = 3;
+    camera.video_format = v4l2_fourcc('B', 'G', '3', 'P');
+    if (v4l2_drm_setup(&camera, 1, nullptr))
+        throw std::runtime_error("V4L2 setup (check isp_media_server and video number)");
+    ready = true;
+    v4l2_format format_now{};
+    format_now.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(camera.video_fd, VIDIOC_G_FMT, &format_now) < 0 ||
+        format_now.fmt.pix.width != width || format_now.fmt.pix.height != height ||
+        format_now.fmt.pix.pixelformat != camera.video_format ||
+        format_now.fmt.pix.sizeimage < frame_size)
+        throw std::runtime_error("ISP did not negotiate the requested BG3P format");
+    const unsigned stride = format_now.fmt.pix.bytesperline;
+    if (stride != 0 && stride != width && stride != width * 3)
+        throw std::runtime_error("padded BG3P rows are unsupported");
+    if (v4l2_drm_start(&camera))
+        throw std::runtime_error("V4L2 stream-on");
+}
+
+void DisplayOutput::open(unsigned card) {
+    screen = display_init(card);
+    if (!screen)
+        throw std::runtime_error("DRM display_init");
+    auto *plane = display_get_plane(screen, DRM_FORMAT_ARGB8888);
+    if (!plane)
+        throw std::runtime_error("no free ARGB8888 DRM plane");
+    for (auto &page : pages) {
+        page = display_allocate_buffer(plane, screen->width, screen->height);
+        if (!page || !page->map)
+            throw std::runtime_error("DRM buffer allocation");
+    }
+}
+
+int Camera::capture(uint8_t *pixels, size_t size) {
+    if (size != frame_size)
         return -EINVAL;
-    auto &camera = device->camera;
+    auto &camera = context;
     pollfd waiter{camera.video_fd, POLLIN, 0};
     int ready = poll(&waiter, 1, 1000);
     if (ready == 0 || (ready < 0 && errno == EINTR))
@@ -180,6 +205,27 @@ extern "C" int k230_capture(Device *device, uint8_t *pixels, size_t size) {
     }
     return ioctl(camera.video_fd, VIDIOC_QBUF, &frame) < 0 ? -errno : result;
 }
+
+extern "C" int k230_capture(Device *device, uint8_t *pixels, size_t size) {
+    return device->camera.capture(pixels, size);
+}
+
+extern "C" Camera *k230_camera_open(unsigned video, unsigned width, unsigned height) {
+    try {
+        auto camera = std::make_unique<Camera>();
+        camera->open(video, width, height);
+        return camera.release();
+    } catch (const std::exception &error) {
+        std::fprintf(stderr, "%s\n", error.what());
+        return nullptr;
+    }
+}
+
+extern "C" int k230_camera_read(Camera *camera, uint8_t *pixels, size_t size) {
+    return camera->capture(pixels, size);
+}
+
+extern "C" void k230_camera_close(Camera *camera) { delete camera; }
 
 extern "C" int k230_infer(Device *device, const uint8_t *pixels, size_t length,
                           float *tensor, size_t count) {
@@ -225,18 +271,22 @@ static int commit_page(struct display_buffer *page) {
     return 0;
 }
 
-extern "C" int k230_present(Device *device, const uint32_t *pixels, size_t count) {
-    auto *page = device->pages[device->page];
-    const size_t row = size_t(page->width) * sizeof(uint32_t);
-    if (count != size_t(page->width) * page->height || page->stride < row ||
-        page->size < size_t(page->stride) * page->height)
+int DisplayOutput::present(const uint32_t *pixels, size_t count) {
+    auto *buffer = pages[page];
+    const size_t row = size_t(buffer->width) * sizeof(uint32_t);
+    if (count != size_t(buffer->width) * buffer->height || buffer->stride < row ||
+        buffer->size < size_t(buffer->stride) * buffer->height)
         return -EINVAL;
-    for (size_t y = 0; y < page->height; ++y)
-        std::memcpy(static_cast<uint8_t *>(page->map) + y * page->stride, pixels + y * page->width, row);
-    int status = commit_page(page);
+    for (size_t y = 0; y < buffer->height; ++y)
+        std::memcpy(static_cast<uint8_t *>(buffer->map) + y * buffer->stride, pixels + y * buffer->width, row);
+    int status = commit_page(buffer);
     if (status == 0)
-        device->page ^= 1;
+        page ^= 1;
     return status;
+}
+
+extern "C" int k230_present(Device *device, const uint32_t *pixels, size_t count) {
+    return device->output.present(pixels, count);
 }
 
 extern "C" int k230_interrupted() { return interrupted; }

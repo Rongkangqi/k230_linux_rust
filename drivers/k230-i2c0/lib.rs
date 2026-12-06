@@ -5,4 +5,7 @@
 extern crate std;
 
 mod engine;
-pub use engine::{Error, Master, RegisterIo};
+pub use engine::{
+    Error, Event, MessageInfo, Messages, RegisterIo, Transfer, IC_CLR_INTR, IC_ENABLE, IC_TAR,
+    INITIAL_MASK,
+};

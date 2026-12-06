@@ -63,8 +63,10 @@ START · [0x7e + W] · 0x03 · 0xf1 · repeated START · [0x7e + R] · 0x93 · S
 
 读到 `0x2093` 后再检查 CSI0、VVCAM slot 0、ISP 像素输出和帧计数。I²C 读失败时从 controller probe、引脚复用、供电、PWDN、上拉到地址/ACK 按顺序查。已有 sensor 驱动运行时，诊断读取用 Linux 的组合事务，与驱动共用总线锁。用不同软件分别访问相机寄存器仍需要遵循当前传感器模式和电源状态。 [K230 Linux 摄像头适配](https://www.kendryte.com/k230_linux/en/main/advanced_adaptation_guide/sensor_switch_doc.html)
 
-当前 AIMaix DTS 的 I²C0 选择 Rust 轮询传输。在串口可用 `/sys/class/i2c-adapter/i2c-0/name` 验证 adapter，程序继续通过 Linux I²C 接口传输。 [Rust I²C0 源码与真机验证](rust-i2c0.md)
+当前 AIMaix DTS 的 I²C0 选择 Rust 中断传输。在串口用 `/sys/class/i2c-adapter/i2c-0/name` 验证 adapter，通过 `/proc/interrupts` 比较 PLIC 源 21 的计数。 [Rust I²C0 源码与真机验证](rust-i2c0.md) · [控制器目录与重构进度](https://github.com/Rongkangqi/k230_linux_rust/wiki/09-Controller-Catalog)
 
 ## 实例二 · AML020T 点亮和出画面的区别
 
 电源、复位、DSI LP 指令能让 LCD 退出睡眠，后面还要满足高速度像素传输、行/帧时序和 DRM 的帧提交。本配置是 480×360、2 lanes、480 Mbps/lane、10 MHz LP 命令时钟。看 `/sys/class/drm/card*-DSI-*/modes` 确认模式，再以 `k230-yolov8 screen-init 0` 单独提交黑场。实时程序启用后用帧计数、检测结果及活动 framebuffer 检验整条路径。 [DSI 时钟补丁](../boards/aimaix/0061-canaan-dsi-panel-clock.patch) · [应用上板步骤](rust-yolov8-aimaix.md)
+
+摄像头可独立运行 `k230-yolov8 camera-probe 2 3` 检查帧长度与内容校验，再单独验证黑场和整链。 [摄像头和显示控制器专题](https://github.com/Rongkangqi/k230_linux_rust/wiki/08-Camera-and-Display-Controllers)

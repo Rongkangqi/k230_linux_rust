@@ -25,6 +25,9 @@ extern "C" {
     ) -> *mut c_void;
     fn k230_close(device: *mut c_void);
     fn k230_capture(device: *mut c_void, pixels: *mut u8, size: usize) -> c_int;
+    fn k230_camera_open(video: u32, width: u32, height: u32) -> *mut c_void;
+    fn k230_camera_read(camera: *mut c_void, pixels: *mut u8, size: usize) -> c_int;
+    fn k230_camera_close(camera: *mut c_void);
     fn k230_infer(
         device: *mut c_void,
         pixels: *const u8,
@@ -125,6 +128,38 @@ impl Drop for Device {
 fn check(status: c_int, stage: &str) -> AppResult<()> {
     if status != 0 {
         return Err(format!("{stage} failed ({status}); see device diagnostics").into());
+    }
+    Ok(())
+}
+
+struct Camera(NonNull<c_void>);
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        // This guard owns the live capture context.
+        unsafe { k230_camera_close(self.0.as_ptr()) };
+    }
+}
+
+pub fn camera_probe(video: u32, frames: usize) -> AppResult<()> {
+    if frames == 0 {
+        return Err("camera-probe requires a positive frame count".into());
+    }
+    let handle = unsafe { k230_camera_open(video, WIDTH as u32, HEIGHT as u32) };
+    let camera = Camera(NonNull::new(handle).ok_or("V4L2 startup failed")?);
+    let mut planar = vec![0; WIDTH * HEIGHT * 3];
+    for index in 0..frames {
+        // The bridge copies the frame into this buffer and returns it to V4L2.
+        let status =
+            unsafe { k230_camera_read(camera.0.as_ptr(), planar.as_mut_ptr(), planar.len()) };
+        check(status, "capture probe")?;
+        let checksum = planar.iter().fold(0x811c9dc5u32, |hash, byte| {
+            (hash ^ u32::from(*byte)).wrapping_mul(0x01000193)
+        });
+        println!(
+            "frame={index} bytes={} fnv1a32={checksum:08x}",
+            planar.len()
+        );
     }
     Ok(())
 }
