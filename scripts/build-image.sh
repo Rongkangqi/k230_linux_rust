@@ -68,6 +68,7 @@ if ! grep -aFq 'canaan,k230-i2c-rust' "$images/k230-canmv-dongshanpi-lpddr4.dtb"
 fi
 if ! grep -aFq 'canaan,k230-aml020t' "$images/k230-canmv-dongshanpi-lpddr4.dtb" ||
    ! grep -Eq '[[:space:]]k230_dsi_aml020t_write$' "$sdk/output/$conf/build"/linux-*/System.map ||
+   ! grep -Eq '[[:space:]]k230_vo_finish_commit$' "$sdk/output/$conf/build"/linux-*/System.map ||
    ! grep -aFq 'K230 CSI Rust PHY test-port' "$target/lib/modules/"*/updates/vvcam_mipi.ko ||
    ! grep -aFq 'K230 Rust VVCAM DMA registry active' "$target/lib/modules/"*/updates/vvcam_vb.ko ||
    ! grep -aFq 'K230 Rust ISP capture queue active' "$target/lib/modules/"*/updates/v4l2/isp/vvcam_isp_subdev.ko ||

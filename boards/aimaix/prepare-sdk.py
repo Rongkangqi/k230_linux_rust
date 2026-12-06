@@ -168,6 +168,13 @@ drm_sources = (
     for name, source in drm_sources
 ))
 
+shutil.copyfile(Path(__file__).with_name("0069-drm-vo-rust-scanout.patch"),
+                kernel_patches / "0069-drm-vo-rust-scanout.patch")
+vo = driver.parent / "k230-vo" / "scanout.rs"
+(kernel_patches / "0070-drm-vo-rust-source.patch").write_text(
+    new_kernel_file("drivers/gpu/drm/canaan/k230-vo-rust.rs", vo.read_text(encoding="utf-8"))
+)
+
 def patch_applied(patch):
     return subprocess.run(["git", "apply", "--reverse", "--check", str(patch)],
                           cwd=sdk, capture_output=True).returncode == 0

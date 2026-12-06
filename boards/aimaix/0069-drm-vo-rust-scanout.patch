@@ -1,0 +1,322 @@
+--- a/drivers/gpu/drm/canaan/canaan_vo.c
++++ b/drivers/gpu/drm/canaan/canaan_vo.c
+@@ -107,30 +107,52 @@
+  * The multi-register write can, very rarely, race the latch and produce a
+  * single-frame chroma tear (both buffers are valid, so it self-heals).
+  */
+-static void canaan_vo_write_base(struct canaan_vo *vo,
+-				 struct canaan_plane *canaan_plane,
+-				 dma_addr_t base0, dma_addr_t base1)
+-{
+-	uint32_t off = canaan_plane->config->plane_offset;
+-
+-	/* Same layer dispatch as canaan_vo_update_plane(). */
+-	if (vo->canaan_plane[0]->id == canaan_plane->id ||
+-	    vo->canaan_plane[5]->id == canaan_plane->id) {		/* video2/3 */
+-		writel(base0, vo->reg_base + off + VO_LAYER2_3_Y_ADDR0_REG_OFFSET);
+-		writel(base0, vo->reg_base + off + VO_LAYER2_3_Y_ADDR1_REG_OFFSET);
+-		writel(base1, vo->reg_base + off + VO_LAYER2_3_UV_ADDR0_REG_OFFSET);
+-		writel(base1, vo->reg_base + off + VO_LAYER2_3_UV_ADDR1_REG_OFFSET);
+-	} else if (vo->canaan_plane[6]->id == canaan_plane->id) {	/* RDMA layer1 */
+-		writel(base0, vo->reg_base + off + VO_LAYER1_Y_ADDR0);
+-		writel(base0, vo->reg_base + off + VO_LAYER1_Y_ADDR1);
+-		writel(base1, vo->reg_base + off + VO_LAYER1_UV_ADDR0);
+-		writel(base1, vo->reg_base + off + VO_LAYER1_UV_ADDR1);
+-	} else {							/* osd */
+-		writel(base0, vo->reg_base + off + VO_OSD0_7_VLU_ADDR0_REG_OFFSET);
+-		writel(base0, vo->reg_base + off + VO_OSD0_7_ALP_ADDR0_REG_OFFSET);
+-		writel(base0, vo->reg_base + off + VO_OSD0_7_VLU_ADDR1_REG_OFFSET);
+-		writel(base0, vo->reg_base + off + VO_OSD0_7_ALP_ADDR1_REG_OFFSET);
+-	}
++extern int k230_vo_program_base(struct canaan_vo *vo, u32 layer, u32 offset,
++                                  u64 luma, u64 chroma);
++extern u64 k230_vo_vfp_delay_ns(u32 clock_khz, u32 htotal, u32 vtotal, u32 vfp);
++extern int k230_vo_rust_irq(struct canaan_vo *vo, u32 status, u32 enable, u64 delay_ns);
++
++void k230_vo_write(struct canaan_vo *vo, u32 offset, u32 value);
++void k230_vo_schedule_vblank(struct canaan_vo *vo, u64 delay_ns);
++void k230_vo_report_frame_start(struct canaan_vo *vo);
++
++void k230_vo_write(struct canaan_vo *vo, u32 offset, u32 value)
++{
++	canaan_vo_write(vo, offset, value);
++}
++
++void k230_vo_schedule_vblank(struct canaan_vo *vo, u64 delay_ns)
++{
++	hrtimer_start(&vo->vfp_timer, ns_to_ktime(delay_ns), HRTIMER_MODE_REL);
++}
++
++void k230_vo_report_frame_start(struct canaan_vo *vo)
++{
++	dev_warn_once(vo->dev, "vfp_delay_ns=0: vblank reported at frame top\n");
++	if (vo->canaan_crtc && atomic_read(&vo->vsync_enabled))
++		drm_crtc_handle_vblank(&vo->canaan_crtc->base);
++}
++
++static int canaan_vo_write_base(struct canaan_vo *vo,
++			       struct canaan_plane *plane,
++			       dma_addr_t base0, dma_addr_t base1)
++{
++	u32 layer;
++	int ret;
++
++	if (vo->canaan_plane[0]->id == plane->id || vo->canaan_plane[5]->id == plane->id)
++		layer = 0;
++	else if (vo->canaan_plane[6]->id == plane->id)
++		layer = 1;
++	else
++		layer = 2;
++
++	ret = k230_vo_program_base(vo, layer, plane->config->plane_offset, base0, base1);
++	if (ret)
++		dev_warn_ratelimited(vo->dev, "Rust VO rejected plane base: %d\n", ret);
++	else
++		dev_info_once(vo->dev, "K230 Rust VO scanout commit active\n");
++	return ret;
+ }
+ 
+ static void canaan_vo_update_video(struct canaan_vo *vo,
+@@ -147,7 +169,7 @@
+ 	uint32_t yctl_reg_offset = config->yctl_reg_offset;
+ 	uint32_t actual_w, start_w, offset_w;
+ 	uint32_t actual_h, start_h, offset_h;
+-	uint32_t y_addr, uv_addr;
++	dma_addr_t y_addr, uv_addr;
+ 	uint32_t stride = 0x00;
+ 	uint32_t disp_en = 0x00;
+ 	dma_addr_t scanout_addr[DRM_FORMAT_MAX_PLANES];
+@@ -194,7 +216,8 @@
+ 
+ 	y_addr = scanout_addr[0];
+ 	uv_addr = scanout_addr[1];
+-	canaan_vo_write_base(vo, canaan_plane, y_addr, uv_addr);
++	if (canaan_vo_write_base(vo, canaan_plane, y_addr, uv_addr))
++		return;
+ 
+ 	stride = (scanout_pitch[0] / 8 - 1) | (actual_h << 16);
+ 	writel(stride,
+@@ -305,7 +328,8 @@
+ 	writel(reg_val, vo->reg_base + yctl_reg_offset);
+ 
+ 	paddr = scanout_addr[0];
+-	canaan_vo_write_base(vo, canaan_plane, paddr, paddr);
++	if (canaan_vo_write_base(vo, canaan_plane, paddr, paddr))
++		return;
+ 
+ 	stride = scanout_pitch[0] / 8;
+ 	writel(stride,
+@@ -353,7 +377,7 @@
+ 	uint32_t yctl_reg_offset = config->yctl_reg_offset;
+ 	uint32_t actual_w, start_w, offset_w;
+ 	uint32_t actual_h, start_h, offset_h;
+-	uint32_t y_addr, uv_addr;
++	dma_addr_t y_addr, uv_addr;
+ 	uint32_t stride = 0x00;
+ 	uint32_t disp_en = 0x00;
+ 	dma_addr_t scanout_addr[DRM_FORMAT_MAX_PLANES];
+@@ -403,7 +427,8 @@
+ 
+ 	y_addr = scanout_addr[0];
+ 	uv_addr = scanout_addr[1];
+-	canaan_vo_write_base(vo, canaan_plane, y_addr, uv_addr);
++	if (canaan_vo_write_base(vo, canaan_plane, y_addr, uv_addr))
++		return;
+ 
+ 	stride = scanout_pitch[0] | (scanout_pitch[1] << 16);
+ 	writel(stride, vo->reg_base + plane_offset + VO_LAYER1_STRIDE);
+@@ -535,45 +560,10 @@
+ static irqreturn_t canaan_vo_irq_handler(int irq, void *dev_id)
+ {
+ 	struct canaan_vo *vo = dev_id;
+-	struct canaan_crtc *canaan_crtc = vo->canaan_crtc;
+-	u32 status;
+-
+-	/*
+-	 * VO_DISP_IRQ status/clear: bits 0..2 are write-1-to-clear
+-	 * (IRQ0 vsync / IRQ1 line / IRQ2 underrun).  Clear exactly the bits
+-	 * that are pending; do not blindly write 0xffffffff.
+-	 */
+-	status = canaan_vo_read(vo, VO_DISP_IRQ_STATUS);
+-	canaan_vo_write(vo, VO_DISP_IRQ_STATUS, status & 0x7);
+-
+-	/* IRQ0 = vsync (frame start, line 0): arm the VFP vblank timer. */
+-	if (status & BIT(0)) {
+-		if (vo->vfp_delay_ns) {
+-			/*
+-			 * The base is already in HW (written in the commit), so
+-			 * the timer is needed only to report the vblank.  Arm it
+-			 * only when a vblank is subscribed; otherwise let the CPU
+-			 * idle instead of running an hrtimer every frame.
+-			 */
+-			if (atomic_read(&vo->vsync_enabled))
+-				hrtimer_start(&vo->vfp_timer,
+-					      ns_to_ktime(vo->vfp_delay_ns),
+-					      HRTIMER_MODE_REL);
+-		} else {
+-			/*
+-			 * No valid delay: degenerate fallback that reports the
+-			 * vblank at the frame top (old timing).  This is the
+-			 * early-report path the VFP scheme exists to avoid, so
+-			 * surface it once -- RDMA (video1) may tear here.
+-			 */
+-			dev_warn_once(vo->dev,
+-				      "vfp_delay_ns=0: vblank reported at frame top (degenerate timing)\n");
+-			if (canaan_crtc && atomic_read(&vo->vsync_enabled))
+-				drm_crtc_handle_vblank(&canaan_crtc->base);
+-		}
+-	}
+-
+-	return IRQ_HANDLED;
++	u32 status = canaan_vo_read(vo, VO_DISP_IRQ_STATUS);
++
++	return k230_vo_rust_irq(vo, status, atomic_read(&vo->vsync_enabled),
++				READ_ONCE(vo->vfp_delay_ns)) ? IRQ_HANDLED : IRQ_NONE;
+ }
+ 
+ int canaan_vo_enable_vblank(struct canaan_vo *vo)
+@@ -682,8 +672,6 @@
+ {
+ 	u32 htotal, hsa, hbp, hact, vsa, vbp, vfp, vact, vtotal;
+ 	u32 reg = 0;
+-	u32 delay_lines;
+-	u64 pclk_hz;
+ 
+ 	htotal = mode->htotal;
+ 	hsa = mode->hsync_end - mode->hsync_start;
+@@ -737,14 +725,7 @@
+ 	 * (video2/3 to the last pixel, video1 a little earlier), so this is the
+ 	 * earliest point at which the old buffer is safe to release.
+ 	 */
+-	delay_lines = vtotal - vfp;
+-	pclk_hz = (u64)mode->clock * 1000;
+-	if (pclk_hz && htotal)
+-		vo->vfp_delay_ns = div64_u64((u64)delay_lines * htotal *
+-						     1000000000ULL,
+-					     pclk_hz);
+-	else
+-		vo->vfp_delay_ns = 0;
++	WRITE_ONCE(vo->vfp_delay_ns, k230_vo_vfp_delay_ns(mode->clock, htotal, vtotal, vfp));
+ 
+ 	/*
+ 	 * video1 (RDMA) fetches each frame a little ahead and latches the next
+@@ -838,11 +819,6 @@
+ 	fsleep(1000);
+ 	writel(0xffffffff, rst);
+ 	iounmap(rst);
+-}
+-
+-void canaan_vo_flush_config(struct canaan_vo *vo)
+-{
+-	writel(0x11, vo->reg_base + VO_REG_LOAD_CTL);
+ }
+ 
+ static const uint32_t video_plane_formats[] = {
+--- a/drivers/gpu/drm/canaan/canaan_crtc.c
++++ b/drivers/gpu/drm/canaan/canaan_crtc.c
+@@ -87,6 +87,32 @@
+ 	}
+ }
+ 
++extern void k230_vo_finish_commit(struct canaan_vo *vo, struct drm_crtc *crtc,
++				   struct drm_pending_vblank_event *event);
++int k230_vo_get_vblank(struct drm_crtc *crtc);
++void k230_vo_arm_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *event);
++void k230_vo_send_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *event);
++
++int k230_vo_get_vblank(struct drm_crtc *crtc)
++{
++	return drm_crtc_vblank_get(crtc);
++}
++
++void k230_vo_arm_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *event)
++{
++	spin_lock_irq(&crtc->dev->event_lock);
++	drm_crtc_arm_vblank_event(crtc, event);
++	spin_unlock_irq(&crtc->dev->event_lock);
++	dev_info_once(crtc->dev->dev, "K230 Rust VO vblank page-flip event active\n");
++}
++
++void k230_vo_send_event(struct drm_crtc *crtc, struct drm_pending_vblank_event *event)
++{
++	spin_lock_irq(&crtc->dev->event_lock);
++	drm_crtc_send_vblank_event(crtc, event);
++	spin_unlock_irq(&crtc->dev->event_lock);
++}
++
+ static void canaan_crtc_atomic_flush(struct drm_crtc *crtc,
+ 				     struct drm_atomic_state *old_crtc_state)
+ {
+@@ -95,16 +121,8 @@
+ 	struct drm_pending_vblank_event *event = crtc->state->event;
+ 
+ 	DRM_DEBUG_DRIVER("Flush the configuration\n");
+-	canaan_vo_flush_config(vo);
+-
+-	if (event) {
+-		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+-
+-		spin_lock_irq(&crtc->dev->event_lock);
+-		drm_crtc_arm_vblank_event(crtc, event);
+-		spin_unlock_irq(&crtc->dev->event_lock);
+-		crtc->state->event = NULL;
+-	}
++	crtc->state->event = NULL;
++	k230_vo_finish_commit(vo, crtc, event);
+ }
+ 
+ static const struct drm_crtc_funcs canaan_crtc_funcs = {
+--- a/drivers/gpu/drm/canaan/canaan_vo.h
++++ b/drivers/gpu/drm/canaan/canaan_vo.h
+@@ -55,6 +55,5 @@
+ 			   struct drm_display_mode *adjusted_mode);
+ void canaan_vo_disable_crtc(struct canaan_vo *vo,
+ 			    struct canaan_crtc *canaan_crtc);
+-void canaan_vo_flush_config(struct canaan_vo *vo);
+ 
+ #endif /* __CANAAN_VO_H__ */
+--- a/drivers/gpu/drm/canaan/canaan_plane.c
++++ b/drivers/gpu/drm/canaan/canaan_plane.c
+@@ -174,6 +174,8 @@
+ 	return ERR_PTR(-EBUSY);
+ }
+ 
++extern int k230_vo_scanout_address(u64 base, u32 offset, u64 *address);
++
+ static int canaan_plane_fill_scanout_from_fb(struct drm_plane_state *plane_state,
+ 					     struct canaan_plane_state *canaan_state)
+ {
+@@ -186,10 +188,12 @@
+ 	for (i = 0; i < info->num_planes; i++) {
+ 		struct drm_gem_dma_object *obj = drm_fb_dma_get_gem_obj(fb, i);
+ 
+-		if (!obj)
++		u64 address;
++
++		if (!obj || k230_vo_scanout_address(obj->dma_addr, fb->offsets[i], &address))
+ 			return -EINVAL;
+ 
+-		canaan_state->addr[i] = obj->dma_addr + fb->offsets[i];
++		canaan_state->addr[i] = address;
+ 		canaan_state->pitch[i] = fb->pitches[i];
+ 	}
+ 
+--- a/drivers/gpu/drm/canaan/Makefile
++++ b/drivers/gpu/drm/canaan/Makefile
+@@ -22,3 +22,16 @@
+ $(obj)/k230-dsi-rust.o: $(src)/k230-dsi-rust.rs $(src)/k230-media-rust.lds FORCE
+ 	$(call if_changed,k230_media_rust)
+ 
++
++canaan-drm-y += k230-vo-rust.o
++targets += k230-vo-rust.o
++
++quiet_cmd_k230_vo_rust = RUSTC   $@
++      cmd_k230_vo_rust = $(RUSTC) --target=riscv64imac-unknown-none-elf \
++	--crate-name k230_vo --edition=2021 --crate-type=lib --emit=obj \
++	-C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=medium \
++	-C force-unwind-tables=no -o $@.raw $< && \
++	$(LD) -r -T $(src)/k230-media-rust.lds -o $@ $@.raw && rm -f $@.raw
++
++$(obj)/k230-vo-rust.o: $(src)/k230-vo-rust.rs $(src)/k230-media-rust.lds FORCE
++	$(call if_changed,k230_vo_rust)

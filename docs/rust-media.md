@@ -2,6 +2,8 @@
 
 两轮各自生成 eMMC 镜像；在继续下一轮前，先验证这一轮的相机和显示。GCC、Rust 双目标、Buildroot 与 LYNX 的环境见 [构建及烧录教程](rust-yolov8-aimaix.md)。
 
+VVCAM 的采集队列、CMA 缓冲和 VO 翻页迁移见[后续的两轮真机记录](rust-video-buffers.md)。
+
 ## 第一轮 · GC2093 和 VVCAM/CSI
 
 - [GC2093 驱动](../drivers/k230-camera/gc2093.rs) 由 SDK 的 `libvvcam.so` 调用。Rust 负责选择 `0x7E/0x37`、读取 `0x03f0/0x03f1` 识别 `0x2093`，以及此后每条读写寄存器命令的编码和 Linux `I2C_RDWR`。寄存器选择器是两个大端字节；读操作使用 repeated START，写操作用显式消息地址。GC2093 的原 SDK 模式表、曝光/增益的策略和 ISP 插件注册仍由 VVCAM C 层提供。
